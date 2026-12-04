@@ -1,0 +1,22 @@
+# Heavy / reproducible dependency & build directories
+node_modules/
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+.next/
+.nuxt/
+dist/
+build/
+target/
+.cache/
+.parcel-cache/
+.turbo/
+.pytest_cache/
+.mypy_cache/
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Unified CLI entrypoint for freestyle-agy-sync
+
+set -euo pipefail
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${ROOT_DIR}/lib/common.sh"
+
+usage() {
+  echo -e "${BOLD}freestyle-agy-sync${NC} — Sync Antigravity & Projects across Laptop <-> Google Drive <-> Freestyle VM
+
+${BOLD}Usage:${NC}
+  ./agy-sync <command> [options]
+
+${BOLD}Commands:${NC}
+  ${CYAN}init${NC}               Install rclone (if needed) & run interactive setup wizard (.env)
+  ${CYAN}push [--dry-run]${NC}   Sync Laptop -> Google Drive (~/.gemini + selected Projects)
+  ${CYAN}provision${NC}          Create/configure Freestyle VM, restore from Drive, setup cron & agy
+  ${CYAN}pull [--dry-run]${NC}   Sync Google Drive -> Laptop (with dry-run preview & confirmation)
+  ${CYAN}backup-vm${NC}          Trigger an immediate VM -> Google Drive backup
+  ${CYAN}status${NC}             Check VM status, tmux 'agy' session, and last backup log
+  ${CYAN}ssh${NC}                Open real SSH session to the Freestyle VM
+  ${CYAN}help${NC}               Show this help message"
+}
+
+cmd_status() {
+  load_env
+  ensure_freestyle
+  [[ -n "${FREESTYLE_API_KEY:-}" ]] && export FREESTYLE_API_KEY
+  header "Freestyle VM Status (${VM_SLUG})"
+  run_freestyle vm exec "$VM_SLUG" -- bash -lc '
+    echo "User: $(whoami) | Home: $HOME"
+    if tmux has-session -t agy 2>/dev/null; then
+      echo "tmux [agy]: RUNNING"
+    else
+      echo "tmux [agy]: NOT RUNNING"
+    fi
+    echo "Cron job:"
+    crontab -l 2>/dev/null | grep "backup-to-drive.sh" || echo "  (none)"
+    echo "Last backup log:"
+    tail -n 5 "$HOME/agy-sync-backup.log" 2>/dev/null || echo "  (no log yet)"
+  '
+}
+
+cmd_ssh() {
+  load_env
+  ensure_freestyle
+  [[ -n "${FREESTYLE_API_KEY:-}" ]] && export FREESTYLE_API_KEY
+  run_freestyle vm ssh "$VM_SLUG" --real-ssh
+}
+
+cmd_backup_vm() {
+  load_env
+  ensure_freestyle
+  [[ -n "${FREESTYLE_API_KEY:-}" ]] && export FREESTYLE_API_KEY
+  header "Triggering Immediate Backup on VM (${VM_SLUG})"
+  run_freestyle vm exec "$VM_SLUG" -- bash -lc '"$HOME/agy-sync-vm/backup-to-drive.sh"'
+}
+
+CMD="${1:-}"
+shift || true
+
+case "$CMD" in
+  init)       exec "${ROOT_DIR}/scripts/01-init-laptop.sh" "$@" ;;
+  push)       exec "${ROOT_DIR}/scripts/02-push-to-drive.sh" "$@" ;;
+  provision)  exec "${ROOT_DIR}/scripts/03-provision-vm.sh" "$@" ;;
+  pull)       exec "${ROOT_DIR}/scripts/04-pull-from-drive.sh" "$@" ;;
+  backup-vm)  cmd_backup_vm ;;
+  status)     cmd_status ;;
+  ssh)        cmd_ssh ;;
+  help|-h|--help) usage ;;
+  "")
+    usage
+    echo ""
+    if [[ ! -f "${ROOT_DIR}/.env" ]]; then
+      info "First time here? Run: ${BOLD}./agy-sync init${NC}"
+    fi
+    ;;
+  *)
+    error "Unknown command: $CMD"
+    usage
+    exit 1
+    ;;
+esac

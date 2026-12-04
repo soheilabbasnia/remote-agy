@@ -1,0 +1,10 @@
+# Local configuration & secrets (never commit)
+.env
+.sync-projects.txt
+rclone.conf
+
+# Logs & temp files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

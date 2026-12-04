@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Runs on the Freestyle VM (via cron or manually): VM -> Google Drive
+
+set -euo pipefail
+
+VM_SYNC_DIR="${HOME}/agy-sync-vm"
+ENV_FILE="${HOME}/.agy-sync.env"
+LOCK_FILE="/tmp/agy-sync-backup.lock"
+
+if [[ -f "$ENV_FILE" ]]; then
+  # shellcheck disable=SC1090
+  set -a
+  source "$ENV_FILE"
+  set +a
+fi
+
+RCLONE_REMOTE="${RCLONE_REMOTE:-gdrive}"
+RCLONE_BACKUP_DIR="${RCLONE_BACKUP_DIR:-freestyle-agy-backup}"
+SYNC_GIT_AUTH="${SYNC_GIT_AUTH:-yes}"
+EXCLUDES_FILE="${VM_SYNC_DIR}/excludes.txt"
+DEST_BASE="${RCLONE_REMOTE}:${RCLONE_BACKUP_DIR}"
+
+# Prevent overlapping cron runs
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+  echo "[$(date -Iseconds)] Backup already running, skipping."
+  exit 0
+fi
+
+echo "[$(date -Iseconds)] Starting VM -> Drive backup..."
+
+RCLONE_COMMON=(--transfers 8 --checkers 16 --fast-list --stats-one-line)
+if [[ -f "$EXCLUDES_FILE" ]]; then
+  RCLONE_COMMON+=(--exclude-from "$EXCLUDES_FILE")
+fi
+
+# 1. Sync ~/.gemini
+if [[ -d "${HOME}/.gemini" ]]; then
+  rclone sync "${HOME}/.gemini" "${DEST_BASE}/gemini" "${RCLONE_COMMON[@]}"
+fi
+
+# 2. Sync all project folders in ~/Projects
+if [[ -d "${HOME}/Projects" ]]; then
+  for dir in "${HOME}/Projects"/*/; do
+    [[ -d "$dir" ]] || continue
+    proj="$(basename "$dir")"
+    rclone sync "$dir" "${DEST_BASE}/projects/${proj}" "${RCLONE_COMMON[@]}"
+  done
+fi
+
+# 3. Sync Git auth if enabled
+if [[ "$SYNC_GIT_AUTH" == "yes" ]]; then
+  [[ -f "${HOME}/.gitconfig" ]] && rclone copyto "${HOME}/.gitconfig" "${DEST_BASE}/git-auth/.gitconfig"
+  [[ -d "${HOME}/.ssh" ]] && rclone sync "${HOME}/.ssh" "${DEST_BASE}/git-auth/.ssh" --transfers 4
+fi
+
+echo "[$(date -Iseconds)] Backup finished successfully."
