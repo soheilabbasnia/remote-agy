@@ -17,15 +17,44 @@ step_bar 1 4 "Google Drive (rclone) Configuration"
 EXISTING_REMOTES="$(rclone listremotes 2>/dev/null | sed 's/:$//' || true)"
 if [[ -n "$EXISTING_REMOTES" ]]; then
   info "Detected existing rclone remotes:"
-  echo "$EXISTING_REMOTES" | sed 's/^/  - /'
-  if confirm "Do you want to add or reconfigure a remote in rclone?" "N"; then
-    rclone config
-    EXISTING_REMOTES="$(rclone listremotes 2>/dev/null | sed 's/:$//' || true)"
-  fi
+  echo "$EXISTING_REMOTES" | sed 's/^/      - /'
+  tui_select RCLONE_ACTION "Google Drive remote action:" 0 \
+    "Use existing remote" \
+    "Connect a new Google Drive (browser OAuth -> 'gdrive')" \
+    "Manual rclone config (advanced)"
+  case "$RCLONE_ACTION" in
+    "Connect a new Google Drive"*)
+      info "Opening browser for Google Drive OAuth..."
+      rclone config create gdrive drive
+      EXISTING_REMOTES="$(rclone listremotes 2>/dev/null | sed 's/:$//' || true)"
+      ;;
+    "Manual rclone config"*)
+      rclone config
+      EXISTING_REMOTES="$(rclone listremotes 2>/dev/null | sed 's/:$//' || true)"
+      ;;
+  esac
 else
-  warn "No rclone remotes found. Let's configure Google Drive now."
-  echo "Tip: Choose 'n' (New remote) -> name it 'gdrive' -> choose 'drive' (Google Drive) -> follow browser OAuth."
-  rclone config
+  warn "No rclone remotes found."
+  tui_select RCLONE_ACTION "How do you want to connect Google Drive?" 0 \
+    "Connect Google Drive now (browser OAuth -> 'gdrive')" \
+    "Connect Google Drive (headless / paste token)" \
+    "Manual rclone config (advanced)" \
+    "Skip for now"
+  case "$RCLONE_ACTION" in
+    "Connect Google Drive now"*)
+      info "Opening browser for Google Drive OAuth..."
+      rclone config create gdrive drive
+      ;;
+    "Connect Google Drive (headless"*)
+      rclone config create gdrive drive config_is_local=false
+      ;;
+    "Manual rclone config"*)
+      rclone config
+      ;;
+    "Skip for now")
+      warn "Skipped Google Drive setup. You can run 'ragy init' again later."
+      ;;
+  esac
   EXISTING_REMOTES="$(rclone listremotes 2>/dev/null | sed 's/:$//' || true)"
 fi
 
