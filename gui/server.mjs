@@ -146,6 +146,7 @@ function runBackgroundJob(name, cmd, args, extraEnv = {}) {
   const id = Date.now().toString();
   const child = spawn(cmd, args, {
     cwd: ROOT_DIR,
+    detached: true,
     env: { ...process.env, RAGY_AUTO_YES: '1', ...extraEnv },
   });
   activeJob = { id, name, status: 'running', child };
@@ -268,7 +269,11 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && parsed.pathname === '/api/cancel') {
     if (activeJob && activeJob.child) {
       const name = activeJob.name;
-      activeJob.child.kill('SIGTERM');
+      try {
+        process.kill(-activeJob.child.pid, 'SIGTERM');
+      } catch {
+        activeJob.child.kill('SIGTERM');
+      }
       activeJob = null;
       broadcast('job_end', { id: 'cancelled', name, code: 130, state: getState() });
       return sendJson(res, 200, { ok: true, cancelled: name });

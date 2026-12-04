@@ -36,6 +36,8 @@ browser_recordings/
 Thumbs.db
 
 # Antigravity runtime / locked DBs / reproducible binaries & caches
+bin/**
+logs/**
 antigravity/brain/**
 antigravity/conversations/**
 antigravity/cache/**
