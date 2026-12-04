@@ -28,19 +28,7 @@ header()  { echo -e "\n  ${BOLD}${CYAN}── $* ──────────�
 die()     { error "$*"; exit 1; }
 
 print_banner() {
-  local title="remote-agy (ragy)"
-  local ver="v${VERSION}"
-  local width=58
-  local pad=$(( width - ${#title} - ${#ver} - 4 ))
-  (( pad < 1 )) && pad=1
-  local spaces
-  spaces="$(printf '%*s' "$pad" '')"
-  echo ""
-  echo -e "  ${GREEN}${BOLD}╔$(printf '═%.0s' $(seq 1 $((width - 2))))╗${NC}"
-  echo -e "  ${GREEN}${BOLD}║${NC} ${BOLD}${title}${NC}${spaces}${GREEN}${BOLD}${ver}${NC} ${GREEN}${BOLD}║${NC}"
-  echo -e "  ${GREEN}${BOLD}║${NC} ${CYAN}Sync Laptop <-> Google Drive <-> Freestyle VM${NC}$(printf '%*s' $((width - 49)) '') ${GREEN}${BOLD}║${NC}"
-  echo -e "  ${GREEN}${BOLD}╚$(printf '═%.0s' $(seq 1 $((width - 2))))╝${NC}"
-  echo ""
+  echo -e "\n  ${GREEN}${BOLD}remote-agy (ragy)${NC} ${DIM}v${VERSION}${NC} — ${CYAN}Laptop <-> Drive <-> Freestyle VM${NC}\n"
 }
 
 # Usage: print_panel "Title" "Label1|Value1" "Label2|Value2" ...
@@ -72,15 +60,7 @@ step_bar() {
   local cur="$1"
   local total="$2"
   local title="$3"
-  local pct=$(( cur * 100 / total ))
-  local bar_w=12
-  local filled=$(( cur * bar_w / total ))
-  local empty=$(( bar_w - filled ))
-  local fstr="" estr=""
-  (( filled > 0 )) && fstr="$(printf '█%.0s' $(seq 1 $filled))"
-  (( empty > 0 )) && estr="$(printf '░%.0s' $(seq 1 $empty))"
-  echo -e "\n  ${GREEN}[${fstr}${DIM}${estr}${NC}${GREEN}]${NC} ${BOLD}Step ${cur}/${total}${NC} ${DIM}(${pct}%)${NC} ${CYAN}— ${title}${NC}"
-  echo -e "  ${DIM}────────────────────────────────────────────────────────${NC}"
+  echo -e "\n  ${CYAN}${BOLD}[${cur}/${total}]${NC} ${BOLD}${title}${NC}"
 }
 
 # Usage: checklist <ok|fail|skip> <name> [detail]
