@@ -332,9 +332,8 @@ load_env() {
     die ".env not found at ${ENV_FILE}. Run 'ragy init' first."
   fi
   # shellcheck disable=SC1090
-  set -a
   source "$ENV_FILE"
-  set +a
+  export -n RCLONE_REMOTE RCLONE_BACKUP_DIR 2>/dev/null || true
 
   VM_SLUG="${VM_SLUG:-agy-vm}"
   VM_SNAPSHOT="${VM_SNAPSHOT:-freestyle/ubuntu}"

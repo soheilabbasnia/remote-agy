@@ -9,9 +9,8 @@ LOCK_FILE="/tmp/agy-sync-backup.lock"
 
 if [[ -f "$ENV_FILE" ]]; then
   # shellcheck disable=SC1090
-  set -a
   source "$ENV_FILE"
-  set +a
+  export -n RCLONE_REMOTE RCLONE_BACKUP_DIR 2>/dev/null || true
 fi
 
 RCLONE_REMOTE="${RCLONE_REMOTE:-gdrive}"
