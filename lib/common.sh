@@ -120,7 +120,7 @@ rclone_progress_flags() {
   if [[ -t 1 ]]; then
     echo "--progress --stats 1s"
   else
-    echo "--stats-one-line -v"
+    echo "--stats-one-line --stats 3s -v"
   fi
 }
 
