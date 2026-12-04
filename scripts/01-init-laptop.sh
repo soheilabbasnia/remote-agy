@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Interactive laptop setup wizard for freestyle-agy-sync
+# Interactive laptop setup wizard for remote-agy
 
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/common.sh"

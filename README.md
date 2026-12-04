@@ -1,4 +1,4 @@
-# freestyle-agy-sync
+# remote-agy
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/Platform-Linux-1793D1.svg?logo=linux&logoColor=white)](#)
@@ -33,8 +33,8 @@ Designed to minimize personal internet usage by running `agy --remote-control` o
 
 ### 1. Clone the repository
 ```bash
-git clone https://github.com/soheilabbasnia/freestyle-agy-sync.git
-cd freestyle-agy-sync
+git clone https://github.com/soheilabbasnia/remote-agy.git
+cd remote-agy
 chmod +x agy-sync scripts/*.sh scripts/vm/*.sh
 ```
 

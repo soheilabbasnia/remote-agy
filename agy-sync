@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Unified CLI entrypoint for freestyle-agy-sync
+# Unified CLI entrypoint for remote-agy
 
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${ROOT_DIR}/lib/common.sh"
 
 usage() {
-  echo -e "${BOLD}freestyle-agy-sync${NC} — Sync Antigravity & Projects across Laptop <-> Google Drive <-> Freestyle VM
+  echo -e "${BOLD}remote-agy${NC} — Sync Antigravity & Projects across Laptop <-> Google Drive <-> Freestyle VM
 
 ${BOLD}Usage:${NC}
   ./agy-sync <command> [options]

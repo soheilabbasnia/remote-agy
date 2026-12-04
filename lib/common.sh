@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared utilities for freestyle-agy-sync
+# Shared utilities for remote-agy
 
 set -euo pipefail
 
