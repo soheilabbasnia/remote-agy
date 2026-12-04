@@ -379,9 +379,13 @@
         <label>Drive Backup Source <input id="p_DRIVE_SRC" disabled /></label>
       </div>
       <div class="muted" id="p_INFO" style="line-height:1.6;"></div>
+      <label class="folder-left" style="flex-direction:row;gap:8px;cursor:pointer;">
+        <input type="checkbox" id="p_FORCE" style="width:auto;" />
+        <span>Force full re-provision (re-run all 8 steps even if VM is already set up)</span>
+      </label>
       <div class="btn-row" style="justify-content:flex-end;margin-top:6px;">
         <button onclick="closeProvisionModal()">Cancel</button>
-        <button class="primary" onclick="confirmProvision()">Confirm & Provision VM ✓</button>
+        <button class="primary" onclick="confirmProvision()">Confirm & Start / Provision VM ✓</button>
       </div>
     </div>
   </div>
@@ -778,9 +782,10 @@
       document.getElementById('f_VM_SLUG').value = document.getElementById('p_VM_SLUG').value;
       document.getElementById('f_VM_SNAPSHOT').value = document.getElementById('p_VM_SNAPSHOT').value;
       document.getElementById('f_BACKUP_INTERVAL_MIN').value = document.getElementById('p_BACKUP_INTERVAL_MIN').value;
+      const force = document.getElementById('p_FORCE').checked;
       await saveConfigFromPrefix('f_');
       closeProvisionModal();
-      runCmd('provision');
+      runCmd('provision', force ? ['--force'] : []);
     }
 
     function runAccount(action) {

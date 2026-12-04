@@ -21,11 +21,37 @@ push_file_to_vm() {
   run_freestyle vm exec "$VM_SLUG" -- bash -c "mkdir -p \"\$(dirname \"${remote_path}\")\" && echo '${b64}' | base64 -d > \"${remote_path}\" && chmod '${mode}' \"${remote_path}\""
 }
 
+FORCE_PROVISION=false
+for arg in "$@"; do
+  [[ "$arg" == "--force" ]] && FORCE_PROVISION=true
+done
+
 print_banner
 step_bar 1 8 "Checking / Creating Freestyle VM (${VM_SLUG})"
 VM_LIST_OUT="$(run_freestyle vm list 2>&1 || true)"
 if echo "$VM_LIST_OUT" | grep -qw "$VM_SLUG"; then
   checklist ok "VM '${VM_SLUG}'" "Already exists"
+  if ! $FORCE_PROVISION; then
+    ALREADY_READY="$(run_freestyle vm exec "$VM_SLUG" -- bash -lc '[ -f "$HOME/agy-sync-vm/restore-from-drive.sh" ] && ([ -x "$HOME/.local/bin/agy" ] || command -v agy >/dev/null 2>&1) && echo YES || echo NO' 2>/dev/null | grep -oE 'YES|NO' | tail -n 1 || echo NO)"
+    if [[ "$ALREADY_READY" == "YES" ]]; then
+      info "VM is already provisioned! Fast-starting cron & agy --remote-control..."
+      run_freestyle vm exec "$VM_SLUG" -- bash -lc '
+        export PATH="$HOME/.local/bin:$PATH"
+        sudo service cron start >/dev/null 2>&1 || true
+        if tmux has-session -t agy 2>/dev/null; then
+          echo "tmux session \"agy\" is already running."
+        else
+          tmux new-session -d -s agy "$HOME/.local/bin/agy --remote-control"
+          echo "Started tmux session \"agy\" running: agy --remote-control"
+        fi
+      '
+      print_panel "VM Ready (Fast Start)" \
+        "VM Slug|${VM_SLUG}" \
+        "tmux Session|agy (running)" \
+        "Web UI|https://antigravity.google"
+      exit 0
+    fi
+  fi
 else
   spin "Creating VM '${VM_SLUG}' from snapshot '${VM_SNAPSHOT}'" -- \
     run_freestyle vm create --snapshot-id "$VM_SNAPSHOT" --slug "$VM_SLUG" --no-ssh
