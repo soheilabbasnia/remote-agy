@@ -21,6 +21,32 @@ push_file_to_vm() {
   run_freestyle vm exec "$VM_SLUG" -- bash -c "mkdir -p \"\$(dirname \"${remote_path}\")\" && echo '${b64}' | base64 -d > \"${remote_path}\" && chmod '${mode}' \"${remote_path}\""
 }
 
+ensure_agy_patched_on_vm() {
+  info "Checking Antigravity CLI patch status on VM (open-antigravity-patcher)..."
+  run_freestyle vm exec "$VM_SLUG" -- bash -lc '
+    set -e
+    PATCHER_DIR="$HOME/agy-sync-vm/open-antigravity-patcher"
+    if [ -d "${PATCHER_DIR}/.git" ]; then
+      git -C "$PATCHER_DIR" pull --ff-only >/dev/null 2>&1 || true
+    else
+      git clone --depth=1 https://github.com/AvenCores/open-antigravity-patcher.git "$PATCHER_DIR" >/dev/null 2>&1 || true
+    fi
+    AGY_BIN="$HOME/.local/bin/agy"
+    if [ -x "$AGY_BIN" ] && [ -d "${PATCHER_DIR}/source" ] && command -v python3 >/dev/null 2>&1; then
+      STATUS="$(PYTHONPATH="${PATCHER_DIR}/source" python3 -c "from patcher.agy.patcher import get_status; print(get_status(\"${AGY_BIN}\")[0])" 2>/dev/null || echo unknown)"
+      if [ "$STATUS" = "patched" ]; then
+        echo "[+] agy CLI is already patched."
+      else
+        echo "[*] Patching agy CLI (${STATUS})..."
+        tmux kill-session -t agy 2>/dev/null || true
+        pkill -x agy 2>/dev/null || true
+        sleep 1
+        PYTHONPATH="${PATCHER_DIR}/source" python3 -c "from patcher.agy.patcher import do_patch_agy, get_status; do_patch_agy(\"${AGY_BIN}\"); print(\"Patch status:\", get_status(\"${AGY_BIN}\")[0])"
+      fi
+    fi
+  '
+}
+
 FORCE_PROVISION=false
 for arg in "$@"; do
   [[ "$arg" == "--force" ]] && FORCE_PROVISION=true
@@ -34,7 +60,8 @@ if echo "$VM_LIST_OUT" | grep -qw "$VM_SLUG"; then
   if ! $FORCE_PROVISION; then
     ALREADY_READY="$(run_freestyle vm exec "$VM_SLUG" -- bash -lc '[ -f "$HOME/agy-sync-vm/restore-from-drive.sh" ] && ([ -x "$HOME/.local/bin/agy" ] || command -v agy >/dev/null 2>&1) && echo YES || echo NO' 2>/dev/null | grep -oE 'YES|NO' | tail -n 1 || echo NO)"
     if [[ "$ALREADY_READY" == "YES" ]]; then
-      info "VM is already provisioned! Fast-starting cron & agy --remote-control..."
+      info "VM is already provisioned! Checking patch & fast-starting cron + agy..."
+      ensure_agy_patched_on_vm
       run_freestyle vm exec "$VM_SLUG" -- bash -lc '
         export PATH="$HOME/.local/bin:$PATH"
         sudo service cron start >/dev/null 2>&1 || true
@@ -63,7 +90,7 @@ run_freestyle vm exec "$VM_SLUG" -- bash -lc '
   export DEBIAN_FRONTEND=noninteractive
   if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update -qq
-    sudo apt-get install -y -qq git tmux curl unzip cron ca-certificates gnupg
+    sudo apt-get install -y -qq git tmux curl unzip cron ca-certificates gnupg python3
   fi
   if ! command -v rclone >/dev/null 2>&1; then
     curl -fsSL https://rclone.org/install.sh | sudo bash
@@ -187,15 +214,15 @@ run_freestyle vm exec "$VM_SLUG" -- bash -lc "
 "
 success "Cron job installed (${CRON_EXPR})."
 
-step_bar 8 8 "Starting Antigravity Remote Control in tmux"
+step_bar 8 8 "Patching & Starting Antigravity Remote Control in tmux"
+ensure_agy_patched_on_vm
 run_freestyle vm exec "$VM_SLUG" -- bash -lc '
   export PATH="$HOME/.local/bin:$PATH"
-  if tmux has-session -t agy 2>/dev/null; then
-    echo "tmux session \"agy\" is already running."
-  else
-    tmux new-session -d -s agy "$HOME/.local/bin/agy --remote-control"
-    echo "Started tmux session \"agy\" running: agy --remote-control"
-  fi
+  tmux kill-session -t agy 2>/dev/null || true
+  pkill -x agy 2>/dev/null || true
+  sleep 0.5
+  tmux new-session -d -s agy "$HOME/.local/bin/agy --remote-control"
+  echo "Started tmux session \"agy\" running: agy --remote-control"
 '
 
 print_panel "VM Provisioning Complete" \

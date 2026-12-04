@@ -14,7 +14,7 @@ collect_auth_files() {
   mkdir -p "${target_dir}/gemini" "${target_dir}/config"
 
   if [[ -d "${HOME}/.gemini" ]]; then
-    find "${HOME}/.gemini" -maxdepth 2 -type f \( \
+    find "${HOME}/.gemini" -maxdepth 3 -type f \( \
       -iname "*oauth*" -o -iname "*cred*" -o -iname "*token*" -o -iname "*account*" -o -iname "*auth*" \
     \) 2>/dev/null | while IFS= read -r f; do
       local rel="${f#${HOME}/.gemini/}"
@@ -36,7 +36,7 @@ collect_auth_files() {
 
 clear_current_auth() {
   if [[ -d "${HOME}/.gemini" ]]; then
-    find "${HOME}/.gemini" -maxdepth 2 -type f \( \
+    find "${HOME}/.gemini" -maxdepth 3 -type f \( \
       -iname "*oauth*" -o -iname "*cred*" -o -iname "*token*" -o -iname "*account*" -o -iname "*auth*" \
     \) -delete 2>/dev/null || true
   fi
@@ -49,9 +49,9 @@ clear_current_auth() {
 
 restart_agy_tmux() {
   export PATH="${HOME}/.local/bin:${PATH}"
-  if tmux has-session -t agy 2>/dev/null; then
-    tmux kill-session -t agy
-  fi
+  tmux kill-session -t agy 2>/dev/null || true
+  pkill -x agy 2>/dev/null || true
+  sleep 0.5
   tmux new-session -d -s agy "${HOME}/.local/bin/agy --remote-control"
   echo "[OK] Restarted tmux session 'agy' with agy --remote-control."
 }
