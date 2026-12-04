@@ -35,11 +35,9 @@ browser_recordings/
 .DS_Store
 Thumbs.db
 
-# Antigravity runtime / locked DBs / reproducible binaries & caches
+# Antigravity runtime / locked WALs / reproducible binaries & caches
 bin/**
 logs/**
-antigravity/brain/**
-antigravity/conversations/**
 antigravity/annotations/**
 antigravity/implicit/**
 antigravity/cache/**
@@ -49,6 +47,4 @@ antigravity/presence/**
 antigravity/daemon/**
 *.db-wal
 *.db-shm
-conversation_summaries.db
-agyhub_summaries_proto.pb
 config/skills/**/.git/**
