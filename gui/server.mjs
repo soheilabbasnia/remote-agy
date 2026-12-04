@@ -77,7 +77,7 @@ function getRcloneInfo() {
     const rcloneConf = path.join(HOME, '.config', 'rclone', 'rclone.conf');
     if (fs.existsSync(rcloneConf)) {
       const confText = fs.readFileSync(rcloneConf, 'utf8');
-      hasCustomClientId = /client_id\s*=\s*\S+/.test(confText);
+      hasCustomClientId = /^client_id[ \t]*=[ \t]*\S+/m.test(confText);
     }
     return { installed: true, version: ver, remotes, hasCustomClientId };
   } catch {
