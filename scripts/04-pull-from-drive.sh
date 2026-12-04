@@ -10,7 +10,7 @@ ensure_rclone
 SRC_BASE="$(rclone_base_dest)"
 MIRROR_ROOT="${HOME}/.cache/remote-agy/drive-mirror"
 read -ra RCLONE_PROG <<< "$(rclone_progress_flags)"
-RCLONE_COMMON=(--exclude-from "$EXCLUDES_FILE" --transfers 8 --checkers 16 --fast-list "${RCLONE_PROG[@]}")
+RCLONE_COMMON=(--exclude-from "$EXCLUDES_FILE" --skip-links --transfers 8 --checkers 16 --fast-list "${RCLONE_PROG[@]}")
 
 DRY_ONLY=false
 EXACT_MIRROR=false

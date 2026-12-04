@@ -25,7 +25,7 @@ done
 
 DEST_BASE="$(rclone_base_dest)"
 read -ra RCLONE_PROG <<< "$(rclone_progress_flags)"
-RCLONE_COMMON=(--exclude-from "$EXCLUDES_FILE" --transfers 8 --checkers 16 --fast-list "${RCLONE_PROG[@]}" "${UPDATE_FLAG[@]}")
+RCLONE_COMMON=(--exclude-from "$EXCLUDES_FILE" --skip-links --transfers 8 --checkers 16 --fast-list "${RCLONE_PROG[@]}" "${UPDATE_FLAG[@]}")
 
 print_banner
 step_bar 1 4 "Syncing Antigravity State (~/.gemini) -> Drive"
