@@ -32,6 +32,17 @@ else
   echo "[WARN] No gemini backup found at ${SRC_BASE}"
 fi
 
+# Bridge Antigravity IDE state (~/.gemini/antigravity/) -> Antigravity CLI (~/.gemini/antigravity-cli/)
+if [[ -d "${HOME}/.gemini/antigravity" ]]; then
+  mkdir -p "${HOME}/.gemini/antigravity-cli/conversations" "${HOME}/.gemini/antigravity-cli/brain"
+  cp -rn "${HOME}/.gemini/antigravity/conversations/." "${HOME}/.gemini/antigravity-cli/conversations/" 2>/dev/null || true
+  cp -rn "${HOME}/.gemini/antigravity/brain/." "${HOME}/.gemini/antigravity-cli/brain/" 2>/dev/null || true
+  if [[ -f "${HOME}/.gemini/antigravity/conversation_summaries.db" ]]; then
+    cp -f "${HOME}/.gemini/antigravity/conversation_summaries.db" "${HOME}/.gemini/antigravity-cli/conversation_summaries.db"
+    rm -f "${HOME}/.gemini/antigravity-cli/conversation_summaries.db-wal" "${HOME}/.gemini/antigravity-cli/conversation_summaries.db-shm"
+  fi
+fi
+
 # 2. Restore Git auth first (so SSH keys are ready for git clone)
 if [[ "$SYNC_GIT_AUTH" == "yes" ]] && rclone lsf "${SRC_BASE}/git-auth" >/dev/null 2>&1; then
   rclone copyto "${SRC_BASE}/git-auth/.gitconfig" "${HOME}/.gitconfig" 2>/dev/null || true
