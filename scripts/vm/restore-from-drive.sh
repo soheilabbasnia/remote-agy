@@ -55,10 +55,14 @@ if rclone copyto "${SRC_BASE}/meta/git-repos.txt" "${VM_SYNC_DIR}/git-repos.txt"
     target="${HOME}/Projects/${repo_name}"
     if [[ -d "${target}/.git" ]]; then
       echo "Fetching existing Git repo: ${repo_name}"
-      git -C "$target" fetch origin || true
+      GIT_TERMINAL_PROMPT=0 git -C "$target" fetch origin </dev/null || true
     else
       echo "Cloning ${repo_name} directly from Git (${repo_url})..."
-      git clone -b "${repo_branch:-main}" "$repo_url" "$target" || git clone "$repo_url" "$target" || echo "[WARN] Failed to clone ${repo_name}"
+      ssh_url="${repo_url/https:\/\/github.com\//git@github.com:}"
+      GIT_TERMINAL_PROMPT=0 git clone -b "${repo_branch:-main}" "$repo_url" "$target" </dev/null \
+        || GIT_TERMINAL_PROMPT=0 git clone "$repo_url" "$target" </dev/null \
+        || { [[ "$ssh_url" != "$repo_url" ]] && GIT_TERMINAL_PROMPT=0 git clone "$ssh_url" "$target" </dev/null; } \
+        || echo "[WARN] Failed to clone ${repo_name}"
     fi
   done < "${VM_SYNC_DIR}/git-repos.txt"
 fi
