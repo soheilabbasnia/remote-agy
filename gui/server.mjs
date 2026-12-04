@@ -161,9 +161,11 @@ function runBackgroundJob(name, cmd, args, extraEnv = {}) {
   const handleChunk = (chunk, stream) => {
     const text = stripAnsi(chunk.toString('utf8'));
     broadcast('log', { id, stream, text });
-    const urlMatch = text.match(/https:\/\/[^\s]+/);
-    if (urlMatch) {
-      broadcast('auth_url', { id, url: urlMatch[0] });
+    if (name === 'Freestyle Login' || name.includes('OAuth')) {
+      const urlMatch = text.match(/https:\/\/[^\s]+/);
+      if (urlMatch) {
+        broadcast('auth_url', { id, url: urlMatch[0] });
+      }
     }
   };
 

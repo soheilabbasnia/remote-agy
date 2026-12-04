@@ -76,7 +76,33 @@ rm -f "$TMP_VM_ENV"
 success "Configs & scripts uploaded to VM."
 
 step_bar 4 8 "Restoring Data from Google Drive -> VM"
-run_freestyle vm exec "$VM_SLUG" -- bash -lc '"$HOME/agy-sync-vm/restore-from-drive.sh"'
+run_freestyle vm exec "$VM_SLUG" -- bash -lc '
+  rm -f /tmp/agy-restore.rc
+  nohup bash -c "\"\$HOME/agy-sync-vm/restore-from-drive.sh\" > \"\$HOME/agy-restore.log\" 2>&1; echo \$? > /tmp/agy-restore.rc" >/dev/null 2>&1 &
+'
+LAST_LINES=0
+while true; do
+  sleep 5
+  STATUS_OUT="$(run_freestyle vm exec "$VM_SLUG" -- bash -lc "
+    total=\$(wc -l < \"\$HOME/agy-restore.log\" 2>/dev/null || echo 0)
+    if [ \"\$total\" -gt \"${LAST_LINES}\" ]; then
+      tail -n +$((LAST_LINES + 1)) \"\$HOME/agy-restore.log\"
+    fi
+    if [ -f /tmp/agy-restore.rc ]; then
+      echo \"__RESTORE_DONE__:\$(cat /tmp/agy-restore.rc):\$total\"
+    else
+      echo \"__RESTORE_WAIT__:\$total\"
+    fi
+  " 2>/dev/null || true)"
+  echo "$STATUS_OUT" | grep -v '^__RESTORE_' | grep -v '^npm notice' || true
+  if echo "$STATUS_OUT" | grep -q '^__RESTORE_DONE__:'; then
+    RC="$(echo "$STATUS_OUT" | grep '^__RESTORE_DONE__:' | head -n 1 | cut -d: -f2)"
+    [[ "${RC:-1}" -eq 0 ]] || die "Restore failed on VM with exit code ${RC}"
+    break
+  fi
+  NEW_TOTAL="$(echo "$STATUS_OUT" | grep '^__RESTORE_WAIT__:' | head -n 1 | cut -d: -f2 || true)"
+  [[ "$NEW_TOTAL" =~ ^[0-9]+$ ]] && LAST_LINES="$NEW_TOTAL"
+done
 success "Data restored on VM."
 
 step_bar 5 8 "Creating Home Path Symlink (Compatibility)"
