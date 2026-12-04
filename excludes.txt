@@ -40,6 +40,8 @@ bin/**
 logs/**
 antigravity/brain/**
 antigravity/conversations/**
+antigravity/annotations/**
+antigravity/implicit/**
 antigravity/cache/**
 antigravity/bin/**
 antigravity/builtin/**

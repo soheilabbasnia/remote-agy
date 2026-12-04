@@ -20,12 +20,16 @@ RCLONE_COMMON=(--transfers 8 --checkers 16 --fast-list --stats-one-line -v)
 
 echo "[$(date -Iseconds)] Restoring from ${SRC_BASE} -> ${HOME}..."
 
-# 1. Restore ~/.gemini
+# 1. Restore ~/.gemini (prefer single compressed archive, fallback to legacy folder)
 mkdir -p "${HOME}/.gemini"
-if rclone lsf "${SRC_BASE}/gemini" >/dev/null 2>&1; then
+if rclone lsf "${SRC_BASE}/gemini-state.tar.gz" >/dev/null 2>&1; then
+  rclone copyto "${SRC_BASE}/gemini-state.tar.gz" /tmp/gemini-state.tar.gz
+  tar -xzf /tmp/gemini-state.tar.gz -C "${HOME}/.gemini"
+  rm -f /tmp/gemini-state.tar.gz
+elif rclone lsf "${SRC_BASE}/gemini" >/dev/null 2>&1; then
   rclone sync "${SRC_BASE}/gemini" "${HOME}/.gemini" "${RCLONE_COMMON[@]}"
 else
-  echo "[WARN] No gemini backup found at ${SRC_BASE}/gemini"
+  echo "[WARN] No gemini backup found at ${SRC_BASE}"
 fi
 
 # 2. Restore Git auth first (so SSH keys are ready for git clone)

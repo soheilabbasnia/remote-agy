@@ -33,9 +33,14 @@ if [[ -f "$EXCLUDES_FILE" ]]; then
   RCLONE_COMMON+=(--exclude-from "$EXCLUDES_FILE")
 fi
 
-# 1. Sync ~/.gemini
+# 1. Sync ~/.gemini as single compressed archive
 if [[ -d "${HOME}/.gemini" ]]; then
-  rclone sync "${HOME}/.gemini" "${DEST_BASE}/gemini" "${RCLONE_COMMON[@]}"
+  GEMINI_ARCHIVE="/tmp/gemini-state.tar.gz"
+  TAR_EXCLUDES=()
+  [[ -f "$EXCLUDES_FILE" ]] && TAR_EXCLUDES=(--exclude-from "$EXCLUDES_FILE")
+  tar "${TAR_EXCLUDES[@]}" --warning=no-file-changed --ignore-failed-read -czf "$GEMINI_ARCHIVE" -C "${HOME}/.gemini" . || [[ $? -eq 1 ]]
+  rclone copyto "$GEMINI_ARCHIVE" "${DEST_BASE}/gemini-state.tar.gz"
+  rm -f "$GEMINI_ARCHIVE"
 fi
 
 # 2. Sync all project folders in ~/Projects

@@ -127,7 +127,17 @@ $DRY_ONLY && warn "Running in DRY-RUN mode (no local files will be modified)."
 
 step_bar 1 2 "Syncing Antigravity State (~/.gemini) <- Drive"
 info "Checking ~/.gemini..."
-if $DRY_ONLY; then
+if rclone lsf "${SRC_BASE}/gemini-state.tar.gz" >/dev/null 2>&1; then
+  if $DRY_ONLY; then
+    info "DRY-RUN: would download & extract gemini-state.tar.gz -> ${LOCAL_GEMINI_DIR}"
+  else
+    mkdir -p "$LOCAL_GEMINI_DIR"
+    rclone copyto "${SRC_BASE}/gemini-state.tar.gz" /tmp/gemini-state.tar.gz "${RCLONE_PROG[@]}"
+    tar --keep-newer-files -xzf /tmp/gemini-state.tar.gz -C "$LOCAL_GEMINI_DIR" 2>/dev/null || tar -xzf /tmp/gemini-state.tar.gz -C "$LOCAL_GEMINI_DIR"
+    rm -f /tmp/gemini-state.tar.gz
+    checklist ok "~/.gemini" "Extracted newer files from gemini-state.tar.gz"
+  fi
+elif $DRY_ONLY; then
   rclone copy --update "${SRC_BASE}/gemini" "$LOCAL_GEMINI_DIR" "${RCLONE_COMMON[@]}" --dry-run || true
 else
   mkdir -p "$LOCAL_GEMINI_DIR"

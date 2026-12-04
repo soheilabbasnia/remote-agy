@@ -28,10 +28,20 @@ read -ra RCLONE_PROG <<< "$(rclone_progress_flags)"
 RCLONE_COMMON=(--exclude-from "$EXCLUDES_FILE" --skip-links --transfers 4 --checkers 8 --fast-list "${RCLONE_PROG[@]}" "${UPDATE_FLAG[@]}")
 
 print_banner
-step_bar 1 4 "Syncing Antigravity State (~/.gemini) -> Drive"
+step_bar 1 4 "Syncing Antigravity State (~/.gemini) -> Drive (Compressed)"
 if [[ -d "$LOCAL_GEMINI_DIR" ]]; then
-  rclone sync "$LOCAL_GEMINI_DIR" "${DEST_BASE}/gemini" "${RCLONE_COMMON[@]}" "${DRY_RUN_FLAG[@]}"
-  checklist ok "~/.gemini" "Synced to Drive"
+  GEMINI_ARCHIVE="/tmp/gemini-state.tar.gz"
+  info "Packing ~/.gemini into single archive (fast upload)..."
+  tar --exclude-from="$EXCLUDES_FILE" --warning=no-file-changed --ignore-failed-read -czf "$GEMINI_ARCHIVE" -C "$LOCAL_GEMINI_DIR" . || [[ $? -eq 1 ]]
+  ARCHIVE_SIZE="$(du -h "$GEMINI_ARCHIVE" | cut -f1)"
+  info "Archive size: ${ARCHIVE_SIZE} (1 file instead of thousands)"
+  if [[ ${#DRY_RUN_FLAG[@]} -eq 0 ]]; then
+    rclone copyto "$GEMINI_ARCHIVE" "${DEST_BASE}/gemini-state.tar.gz" "${RCLONE_PROG[@]}"
+    checklist ok "~/.gemini" "Uploaded gemini-state.tar.gz (${ARCHIVE_SIZE})"
+  else
+    checklist skip "~/.gemini" "DRY-RUN: would upload gemini-state.tar.gz (${ARCHIVE_SIZE})"
+  fi
+  rm -f "$GEMINI_ARCHIVE"
 else
   checklist skip "~/.gemini" "Directory not found: ${LOCAL_GEMINI_DIR}"
 fi
