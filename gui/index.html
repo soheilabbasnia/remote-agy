@@ -116,6 +116,14 @@
       padding: 2px 8px; font-size: 0.75rem; border-radius: 6px;
       background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.35); color: #fca5a5;
     }
+    .action-group {
+      padding: 12px 14px; border-radius: 10px;
+      background: rgba(0, 0, 0, 0.24); border: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .action-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .action-title { font-size: 0.9rem; font-weight: 600; color: #fff; }
+    .action-desc { font-size: 0.78rem; color: var(--muted); }
   </style>
 </head>
 <body>
@@ -219,29 +227,61 @@
     <!-- MAIN CONTROL CENTER -->
     <div class="grid hidden" id="dashboardView">
       <div class="card">
-        <h2>Connections & Sync Actions</h2>
-        <div class="btn-row">
-          <button id="btnInstallRclone" onclick="postAction('/api/install-rclone')">Install rclone</button>
-          <button class="primary" onclick="postAction('/api/rclone/connect', {name: 'gdrive'})">Connect Google Drive</button>
-          <button class="primary" onclick="postAction('/api/freestyle/login')">Login Freestyle</button>
+        <h2>Workflow & Server Controls</h2>
+
+        <div class="action-group">
+          <div class="action-head">
+            <span class="action-title">1. Upload to Google Drive</span>
+            <span class="badge">Client → Drive</span>
+          </div>
+          <div class="action-desc">Uploads ~/.gemini, selected folders, and Git/SSH auth to Google Drive.</div>
+          <div class="btn-row">
+            <button class="success" onclick="runCmd('push')">↑ Push to Drive</button>
+            <button onclick="runCmd('push', ['--dry-run'])">Preview (Dry Run)</button>
+          </div>
         </div>
-        <hr style="border:0;border-top:1px solid var(--border);width:100%;margin:4px 0;">
-        <div class="btn-row">
-          <button class="success" onclick="runCmd('push')">Push to Drive</button>
-          <button onclick="runCmd('push', ['--dry-run'])">Preview Push</button>
-          <button class="primary" onclick="runCmd('provision')">Provision VM</button>
-          <button class="warn" onclick="runCmd('pull')">Pull from Drive</button>
-          <button onclick="runCmd('pull', ['--dry-run'])">Preview Pull</button>
-          <button onclick="runCmd('status')">VM Status</button>
-          <button onclick="runCmd('backup-vm')">Backup VM Now</button>
+
+        <div class="action-group">
+          <div class="action-head">
+            <span class="action-title">2. Setup Cloud Server (VM)</span>
+            <span class="badge">Drive → VM</span>
+          </div>
+          <div class="action-desc">Creates/updates Freestyle VM, restores backup, sets auto-backup cron & starts agy.</div>
+          <div class="btn-row">
+            <button class="primary" onclick="openProvisionModal()">☁ Create / Provision VM</button>
+            <button onclick="runCmd('status')">Check Status</button>
+            <button onclick="runCmd('backup-vm')">Backup VM Now</button>
+          </div>
         </div>
-        <hr style="border:0;border-top:1px solid var(--border);width:100%;margin:4px 0;">
-        <h2>Pro Account Switcher (VM)</h2>
-        <div class="btn-row" style="align-items:center;">
-          <input id="acctName" placeholder="Account name (e.g. pro2)" style="flex:1;min-width:140px;" />
-          <button onclick="runCmd('account', ['list'])">List</button>
-          <button onclick="runAccount('save')">Save Current</button>
-          <button class="primary" onclick="runAccount('switch')">Switch</button>
+
+        <div class="action-group">
+          <div class="action-head">
+            <span class="action-title">3. Download Changes</span>
+            <span class="badge">Drive → Client</span>
+          </div>
+          <div class="action-desc">Pulls latest updates from Google Drive back to your local folders (Git-aware).</div>
+          <div class="btn-row">
+            <button class="warn" onclick="runCmd('pull')">↓ Pull from Drive</button>
+            <button onclick="runCmd('pull', ['--dry-run'])">Preview (Dry Run)</button>
+          </div>
+        </div>
+
+        <div class="action-group">
+          <div class="action-head">
+            <span class="action-title">Connections & Pro Accounts</span>
+          </div>
+          <div class="btn-row">
+            <button id="btnInstallRclone" onclick="postAction('/api/install-rclone')">Install rclone</button>
+            <button onclick="postAction('/api/rclone/connect', {name: 'gdrive'})">Google Drive Auth</button>
+            <button onclick="postAction('/api/freestyle/login')">Freestyle Auth</button>
+          </div>
+          <div class="action-desc" style="margin-top:4px;">Pro Account Switcher (save or switch Antigravity Pro logins on VM):</div>
+          <div class="btn-row" style="align-items:center;">
+            <input id="acctName" placeholder="Profile name (e.g. pro2)" style="flex:1;min-width:140px;" />
+            <button onclick="runCmd('account', ['list'])">List</button>
+            <button onclick="runAccount('save')">Save Current</button>
+            <button class="primary" onclick="runAccount('switch')">Switch</button>
+          </div>
         </div>
       </div>
 
@@ -281,6 +321,30 @@
     <div class="card">
       <h2>Live Output <button onclick="clearLog()" style="padding:4px 10px;font-size:0.75rem;">Clear</button></h2>
       <div class="console" id="consoleBox">Ready.</div>
+    </div>
+  </div>
+
+  <!-- PROVISION VM CONFIRMATION MODAL -->
+  <div class="modal-backdrop hidden" id="provisionModal">
+    <div class="modal" style="max-width:520px;">
+      <h2 style="margin:0;font-size:1.05rem;">Confirm Server (VM) Configuration</h2>
+      <p class="muted">Review the VM settings below before creating or provisioning on Freestyle:</p>
+      <div class="form-grid">
+        <label>VM Slug <input id="p_VM_SLUG" /></label>
+        <label>VM Snapshot <input id="p_VM_SNAPSHOT" /></label>
+        <label>Backup Interval
+          <select id="p_BACKUP_INTERVAL_MIN">
+            <option value="30">Every 30 minutes</option>
+            <option value="60">Every 60 minutes</option>
+          </select>
+        </label>
+        <label>Drive Backup Source <input id="p_DRIVE_SRC" disabled /></label>
+      </div>
+      <div class="muted" id="p_INFO" style="line-height:1.6;"></div>
+      <div class="btn-row" style="justify-content:flex-end;margin-top:6px;">
+        <button onclick="closeProvisionModal()">Cancel</button>
+        <button class="primary" onclick="confirmProvision()">Confirm & Provision VM ✓</button>
+      </div>
     </div>
   </div>
 
@@ -615,6 +679,30 @@
     }
 
     function runCmd(cmd, args = []) { postAction('/api/run', { cmd, args }); }
+
+    function openProvisionModal() {
+      document.getElementById('p_VM_SLUG').value = document.getElementById('f_VM_SLUG').value || 'agy-vm';
+      document.getElementById('p_VM_SNAPSHOT').value = document.getElementById('f_VM_SNAPSHOT').value || 'freestyle/ubuntu';
+      document.getElementById('p_BACKUP_INTERVAL_MIN').value = document.getElementById('f_BACKUP_INTERVAL_MIN').value || '30';
+      const remote = document.getElementById('f_RCLONE_REMOTE').value || 'gdrive';
+      const folder = document.getElementById('f_RCLONE_BACKUP_DIR').value || 'freestyle-agy-backup';
+      document.getElementById('p_DRIVE_SRC').value = `${remote}:${folder}`;
+      document.getElementById('p_INFO').textContent = `Selected folders to restore: ${selectedSet.size} | Git/SSH auth sync: ${document.getElementById('f_SYNC_GIT_AUTH').value}`;
+      document.getElementById('provisionModal').classList.remove('hidden');
+    }
+
+    function closeProvisionModal() {
+      document.getElementById('provisionModal').classList.add('hidden');
+    }
+
+    async function confirmProvision() {
+      document.getElementById('f_VM_SLUG').value = document.getElementById('p_VM_SLUG').value;
+      document.getElementById('f_VM_SNAPSHOT').value = document.getElementById('p_VM_SNAPSHOT').value;
+      document.getElementById('f_BACKUP_INTERVAL_MIN').value = document.getElementById('p_BACKUP_INTERVAL_MIN').value;
+      await saveConfigFromPrefix('f_');
+      closeProvisionModal();
+      runCmd('provision');
+    }
 
     function runAccount(action) {
       const name = document.getElementById('acctName').value.trim();
