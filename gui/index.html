@@ -275,7 +275,7 @@
           </div>
           <div class="btn-row">
             <button id="btnInstallRclone" onclick="postAction('/api/install-rclone')">Install rclone</button>
-            <button onclick="postAction('/api/rclone/connect', {name: 'gdrive'})">Google Drive Auth</button>
+            <button class="primary" onclick="openGdriveModal()">Google Drive Auth</button>
             <button onclick="postAction('/api/freestyle/login')">Freestyle Auth</button>
           </div>
           <div class="action-desc" style="margin-top:4px;">Pro Account Switcher (save or switch Antigravity Pro logins on VM):</div>
@@ -329,6 +329,31 @@
         </span>
       </h2>
       <div class="console" id="consoleBox">Ready.</div>
+    </div>
+  </div>
+
+  <!-- GOOGLE DRIVE CUSTOM CLIENT ID MODAL -->
+  <div class="modal-backdrop hidden" id="gdriveModal">
+    <div class="modal" style="max-width:560px;">
+      <h2 style="margin:0;font-size:1.05rem;">Connect Google Drive (Personal Client ID Recommended)</h2>
+      <p class="muted" style="line-height:1.6;">
+        Using rclone's shared Client ID causes <b>RATE_LIMIT_EXCEEDED</b> delays. Create a free personal one in 2 minutes:
+        <br>1. Open <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" style="color:#7dd3fc;">Google Cloud Console</a> → Enable <b>Google Drive API</b>
+        <br>2. <b>OAuth consent screen</b> → External → Add your Gmail as <b>Test user</b>
+        <br>3. <b>Credentials</b> → Create OAuth client ID → <b>Desktop app</b>
+        <br>4. Paste Client ID &amp; Secret below and click Connect:
+      </p>
+      <div class="form-grid" style="grid-template-columns:1fr;">
+        <label>Google Client ID <input id="g_clientId" placeholder="1234567890-xxxx.apps.googleusercontent.com" /></label>
+        <label>Google Client Secret <input id="g_clientSecret" placeholder="GOCSPX-..." /></label>
+      </div>
+      <div class="btn-row" style="justify-content:space-between;margin-top:6px;">
+        <button onclick="closeGdriveModal()">Cancel</button>
+        <div class="btn-row">
+          <button onclick="connectGdrive(false)">Use Shared (Slow)</button>
+          <button class="primary" onclick="connectGdrive(true)">Connect with Personal Client ID ✓</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -432,7 +457,9 @@
 
       const hasDrive = st.rclone.remotes.length > 0;
       document.getElementById('dotGdrive').classList.toggle('ok', hasDrive);
-      document.getElementById('txtGdrive').textContent = hasDrive ? `Drive (${st.rclone.remotes[0]})` : 'Drive not connected';
+      document.getElementById('txtGdrive').textContent = hasDrive
+        ? (st.rclone.hasCustomClientId ? `Drive (${st.rclone.remotes[0]} • Fast)` : `Drive (${st.rclone.remotes[0]} • Shared)`)
+        : 'Drive not connected';
 
       document.getElementById('dotFreestyle').classList.toggle('ok', st.freestyle.loggedIn);
       document.getElementById('txtFreestyle').textContent = st.freestyle.loggedIn ? 'Freestyle OK' : 'Freestyle logged out';
@@ -707,6 +734,24 @@
     }
 
     function runCmd(cmd, args = []) { postAction('/api/run', { cmd, args }); }
+
+    function openGdriveModal() {
+      document.getElementById('gdriveModal').classList.remove('hidden');
+    }
+
+    function closeGdriveModal() {
+      document.getElementById('gdriveModal').classList.add('hidden');
+    }
+
+    function connectGdrive(useCustom) {
+      const clientId = useCustom ? document.getElementById('g_clientId').value.trim() : '';
+      const clientSecret = useCustom ? document.getElementById('g_clientSecret').value.trim() : '';
+      if (useCustom && (!clientId || !clientSecret)) {
+        return alert('Please paste both Client ID and Client Secret.');
+      }
+      closeGdriveModal();
+      postAction('/api/rclone/connect', { name: 'gdrive', clientId, clientSecret });
+    }
 
     function openProvisionModal() {
       document.getElementById('p_VM_SLUG').value = document.getElementById('f_VM_SLUG').value || 'agy-vm';

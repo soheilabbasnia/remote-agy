@@ -73,9 +73,15 @@ function getRcloneInfo() {
     const ver = execSync('rclone --version', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).split('\n')[0].trim();
     const remotesRaw = execSync('rclone listremotes', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
     const remotes = remotesRaw.split('\n').map(s => s.trim().replace(/:$/, '')).filter(Boolean);
-    return { installed: true, version: ver, remotes };
+    let hasCustomClientId = false;
+    const rcloneConf = path.join(HOME, '.config', 'rclone', 'rclone.conf');
+    if (fs.existsSync(rcloneConf)) {
+      const confText = fs.readFileSync(rcloneConf, 'utf8');
+      hasCustomClientId = /client_id\s*=\s*\S+/.test(confText);
+    }
+    return { installed: true, version: ver, remotes, hasCustomClientId };
   } catch {
-    return { installed: false, version: null, remotes: [] };
+    return { installed: false, version: null, remotes: [], hasCustomClientId: false };
   }
 }
 
@@ -294,7 +300,11 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && parsed.pathname === '/api/rclone/connect') {
     const body = await readJsonBody(req);
     const name = (body.name || 'gdrive').replace(/[^a-zA-Z0-9_-]/g, '');
-    const job = runBackgroundJob('Connect Google Drive (OAuth)', 'rclone', ['config', 'create', name, 'drive']);
+    const args = ['config', 'create', name, 'drive'];
+    if (body.clientId && body.clientSecret) {
+      args.push('client_id', String(body.clientId).trim(), 'client_secret', String(body.clientSecret).trim());
+    }
+    const job = runBackgroundJob('Connect Google Drive (OAuth)', 'rclone', args);
     return sendJson(res, job.error ? 409 : 200, job);
   }
 
