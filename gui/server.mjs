@@ -105,7 +105,8 @@ function getProjectsInfo(projectsDir) {
       .map(s => s.trim())
       .filter(Boolean);
   }
-  return { all, selected };
+  const custom = selected.filter(s => s.startsWith('/'));
+  return { all, custom, selected };
 }
 
 function getState() {
@@ -189,6 +190,26 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'GET' && parsed.pathname === '/api/state') {
     return sendJson(res, 200, getState());
+  }
+
+  if (req.method === 'GET' && parsed.pathname === '/api/browse-folder') {
+    try {
+      const pyScript = [
+        'import gi',
+        'gi.require_version("Gtk", "3.0")',
+        'from gi.repository import Gtk',
+        'dlg = Gtk.FileChooserDialog(title="Select Folder to Sync", action=Gtk.FileChooserAction.SELECT_FOLDER)',
+        'dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)',
+        'resp = dlg.run()',
+        'print(dlg.get_filename() or "" if resp == Gtk.ResponseType.OK else "")',
+        'dlg.destroy()'
+      ].join('; ');
+      const cmd = `if command -v zenity >/dev/null 2>&1; then zenity --file-selection --directory --title="Select Folder to Sync" 2>/dev/null || true; elif command -v kdialog >/dev/null 2>&1; then kdialog --getexistingdirectory "$HOME" 2>/dev/null || true; else python3 -c '${pyScript}' 2>/dev/null || true; fi`;
+      const picked = execSync(cmd, { encoding: 'utf8', shell: '/bin/bash' }).trim();
+      return sendJson(res, 200, { path: picked || null });
+    } catch {
+      return sendJson(res, 200, { path: null });
+    }
   }
 
   if (req.method === 'GET' && parsed.pathname === '/api/stream') {

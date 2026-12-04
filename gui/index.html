@@ -7,7 +7,7 @@
   <style>
     :root {
       --bg: #0b0f17;
-      --card: rgba(20, 27, 41, 0.78);
+      --card: rgba(20, 27, 41, 0.82);
       --border: rgba(255, 255, 255, 0.08);
       --text: #e6edf3;
       --muted: #8b949e;
@@ -34,7 +34,7 @@
     }
     .brand { display: flex; align-items: center; gap: 10px; font-size: 1.2rem; font-weight: 700; }
     .badge { font-size: 0.75rem; padding: 3px 9px; border-radius: 999px; background: rgba(56,189,248,0.15); color: var(--accent); border: 1px solid rgba(56,189,248,0.3); }
-    .pills { display: flex; flex-wrap: wrap; gap: 8px; }
+    .pills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .pill {
       font-size: 0.8rem; padding: 5px 11px; border-radius: 999px;
       background: rgba(255,255,255,0.04); border: 1px solid var(--border);
@@ -42,7 +42,7 @@
     }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
     .dot.ok { background: var(--green); }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 18px; }
     .card {
       background: var(--card); border: 1px solid var(--border); border-radius: 14px;
       padding: 18px 20px; backdrop-filter: blur(12px);
@@ -68,16 +68,28 @@
       padding: 8px 10px; color: var(--text); font-size: 0.86rem; outline: none;
     }
     input:focus, select:focus { border-color: var(--accent); }
-    .proj-list {
-      max-height: 210px; overflow-y: auto; border: 1px solid var(--border);
-      border-radius: 10px; padding: 8px; background: rgba(0,0,0,0.25);
-      display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px;
+    .folder-list {
+      max-height: 260px; overflow-y: auto; border: 1px solid var(--border);
+      border-radius: 10px; padding: 6px; background: rgba(0,0,0,0.28);
+      display: flex; flex-direction: column; gap: 4px;
     }
-    .proj-item {
-      display: flex; flex-direction: row; align-items: center; gap: 7px;
-      font-size: 0.83rem; color: var(--text); padding: 4px 6px; border-radius: 6px; cursor: pointer;
+    .folder-row {
+      display: flex; flex-direction: row; align-items: center; justify-content: space-between;
+      gap: 10px; padding: 8px 10px; border-radius: 8px; cursor: pointer;
+      border: 1px solid transparent;
     }
-    .proj-item:hover { background: rgba(255,255,255,0.05); }
+    .folder-row:hover { background: rgba(255,255,255,0.05); border-color: rgba(255,255,255,0.06); }
+    .folder-left { display: flex; align-items: center; gap: 10px; font-size: 0.88rem; color: var(--text); font-weight: 500; }
+    .folder-path { font-size: 0.75rem; color: var(--muted); font-family: ui-monospace, monospace; }
+    .wizard-steps { display: flex; gap: 8px; flex-wrap: wrap; }
+    .wstep {
+      flex: 1; min-width: 140px; padding: 9px 12px; border-radius: 10px;
+      border: 1px solid var(--border); background: rgba(255,255,255,0.03);
+      font-size: 0.82rem; color: var(--muted); font-weight: 600;
+    }
+    .wstep.active { border-color: var(--accent); color: #7dd3fc; background: rgba(56,189,248,0.12); }
+    .wstep.done { border-color: rgba(34,197,94,0.4); color: #86efac; }
+    .hidden { display: none !important; }
     .auth-banner {
       display: none; padding: 10px 14px; border-radius: 10px;
       background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.4);
@@ -87,7 +99,7 @@
     .console {
       background: #06090f; border: 1px solid var(--border); border-radius: 12px;
       padding: 14px; font-family: "JetBrains Mono", ui-monospace, monospace;
-      font-size: 0.8rem; line-height: 1.5; height: 260px; overflow-y: auto;
+      font-size: 0.8rem; line-height: 1.5; height: 220px; overflow-y: auto;
       white-space: pre-wrap; color: #cbd5e1;
     }
   </style>
@@ -97,13 +109,14 @@
     <div class="topbar">
       <div class="brand">
         <span>remote-agy</span>
-        <span class="badge" id="verBadge">v0.5.0</span>
+        <span class="badge" id="verBadge">v0.6.0</span>
       </div>
       <div class="pills">
         <div class="pill"><span class="dot" id="dotRclone"></span><span id="txtRclone">rclone</span></div>
         <div class="pill"><span class="dot" id="dotGdrive"></span><span id="txtGdrive">Google Drive</span></div>
         <div class="pill"><span class="dot" id="dotFreestyle"></span><span id="txtFreestyle">Freestyle</span></div>
         <div class="pill"><span class="dot" id="dotConfig"></span><span id="txtConfig">Config</span></div>
+        <button onclick="openWizard()" style="padding:5px 11px;font-size:0.78rem;">Setup Wizard</button>
       </div>
     </div>
 
@@ -112,17 +125,93 @@
       <a id="authLink" href="#" target="_blank" rel="noopener"></a>
     </div>
 
-    <div class="grid">
+    <!-- INITIAL SETUP WIZARD -->
+    <div class="card hidden" id="wizardView">
+      <h2>Initial Setup Wizard</h2>
+      <div class="wizard-steps">
+        <div class="wstep" id="ws1">1. Accounts & Tools</div>
+        <div class="wstep" id="ws2">2. Sync & VM Settings</div>
+        <div class="wstep" id="ws3">3. Select Folders</div>
+        <div class="wstep" id="ws4">4. Review & Save</div>
+      </div>
+
+      <div id="wPane1" class="card" style="background:rgba(0,0,0,0.2);">
+        <h2>Step 1: Prerequisites & Connections</h2>
+        <p class="muted">Install rclone (if missing) and connect your Google Drive & Freestyle accounts.</p>
+        <div class="btn-row">
+          <button id="wBtnInstallRclone" onclick="postAction('/api/install-rclone')">Install rclone</button>
+          <button class="primary" onclick="postAction('/api/rclone/connect', {name: 'gdrive'})">Connect Google Drive</button>
+          <button class="primary" onclick="postAction('/api/freestyle/login')">Login Freestyle</button>
+        </div>
+        <div class="btn-row" style="justify-content:flex-end;margin-top:8px;">
+          <button class="primary" onclick="setWizardStep(2)">Next: Settings →</button>
+        </div>
+      </div>
+
+      <div id="wPane2" class="card hidden" style="background:rgba(0,0,0,0.2);">
+        <h2>Step 2: Sync & VM Settings</h2>
+        <div class="form-grid">
+          <label>rclone Remote <input id="w_RCLONE_REMOTE" /></label>
+          <label>Drive Backup Folder <input id="w_RCLONE_BACKUP_DIR" /></label>
+          <label>Auto-Backup Interval
+            <select id="w_BACKUP_INTERVAL_MIN">
+              <option value="30">30 minutes</option>
+              <option value="60">60 minutes</option>
+            </select>
+          </label>
+          <label>VM Slug <input id="w_VM_SLUG" /></label>
+          <label>VM Snapshot <input id="w_VM_SNAPSHOT" /></label>
+          <label>Sync Git & SSH Auth
+            <select id="w_SYNC_GIT_AUTH">
+              <option value="yes">Yes</option>
+              <option value="no">No</option>
+            </select>
+          </label>
+          <label>Local ~/.gemini <input id="w_LOCAL_GEMINI_DIR" /></label>
+          <label>Default Projects Dir <input id="w_LOCAL_PROJECTS_DIR" /></label>
+        </div>
+        <div class="btn-row" style="justify-content:space-between;margin-top:8px;">
+          <button onclick="setWizardStep(1)">← Back</button>
+          <button class="primary" onclick="setWizardStep(3)">Next: Select Folders →</button>
+        </div>
+      </div>
+
+      <div id="wPane3" class="card hidden" style="background:rgba(0,0,0,0.2);">
+        <h2>Step 3: Select Folders to Sync <span class="muted" id="wProjCount">0 selected</span></h2>
+        <p class="muted">Nothing is pre-selected. Check the folders you want or add custom folders from anywhere on your system.</p>
+        <div class="btn-row">
+          <input id="wFilter" placeholder="Filter folders..." oninput="renderFolderLists()" style="flex:1;min-width:160px;" />
+          <button class="primary" onclick="browseCustomFolder()">+ Add Custom Folder</button>
+          <button onclick="toggleAllFolders(true)">Select All</button>
+          <button onclick="toggleAllFolders(false)">Clear</button>
+        </div>
+        <div class="folder-list" id="wFolderList"></div>
+        <div class="btn-row" style="justify-content:space-between;margin-top:8px;">
+          <button onclick="setWizardStep(2)">← Back</button>
+          <button class="primary" onclick="setWizardStep(4)">Next: Review →</button>
+        </div>
+      </div>
+
+      <div id="wPane4" class="card hidden" style="background:rgba(0,0,0,0.2);">
+        <h2>Step 4: Review & Finish</h2>
+        <div id="wSummary" class="muted" style="line-height:1.7;"></div>
+        <div class="btn-row" style="justify-content:space-between;margin-top:8px;">
+          <button onclick="setWizardStep(3)">← Back</button>
+          <button class="success" onclick="finishWizard()">Save & Open Control Center ✓</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MAIN CONTROL CENTER -->
+    <div class="grid hidden" id="dashboardView">
       <div class="card">
-        <h2>1. Prerequisites & Accounts</h2>
-        <p class="muted">Install required tools and connect your Google Drive & Freestyle accounts with one click.</p>
+        <h2>Connections & Sync Actions</h2>
         <div class="btn-row">
           <button id="btnInstallRclone" onclick="postAction('/api/install-rclone')">Install rclone</button>
           <button class="primary" onclick="postAction('/api/rclone/connect', {name: 'gdrive'})">Connect Google Drive</button>
           <button class="primary" onclick="postAction('/api/freestyle/login')">Login Freestyle</button>
         </div>
         <hr style="border:0;border-top:1px solid var(--border);width:100%;margin:4px 0;">
-        <h2>Sync & VM Actions</h2>
         <div class="btn-row">
           <button class="success" onclick="runCmd('push')">Push to Drive</button>
           <button onclick="runCmd('push', ['--dry-run'])">Preview Push</button>
@@ -143,7 +232,7 @@
       </div>
 
       <div class="card">
-        <h2>2. Settings & Projects</h2>
+        <h2>Settings & Selected Folders</h2>
         <div class="form-grid">
           <label>rclone Remote <input id="f_RCLONE_REMOTE" /></label>
           <label>Drive Backup Folder <input id="f_RCLONE_BACKUP_DIR" /></label>
@@ -162,17 +251,16 @@
             </select>
           </label>
           <label>Local ~/.gemini <input id="f_LOCAL_GEMINI_DIR" /></label>
-          <label>Local Projects Dir <input id="f_LOCAL_PROJECTS_DIR" /></label>
+          <label>Default Projects Dir <input id="f_LOCAL_PROJECTS_DIR" /></label>
         </div>
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
-          <span class="muted">Projects to Sync (<span id="projCount">0</span>)</span>
-          <div class="btn-row">
-            <button onclick="toggleAllProjects(true)" style="padding:4px 9px;font-size:0.75rem;">All</button>
-            <button onclick="toggleAllProjects(false)" style="padding:4px 9px;font-size:0.75rem;">None</button>
-          </div>
+        <div class="btn-row" style="margin-top:4px;align-items:center;">
+          <span class="muted" style="flex:1;">Folders (<span id="projCount">0</span>)</span>
+          <button class="primary" onclick="browseCustomFolder()" style="padding:5px 10px;font-size:0.78rem;">+ Add Folder</button>
+          <button onclick="toggleAllFolders(true)" style="padding:5px 10px;font-size:0.78rem;">All</button>
+          <button onclick="toggleAllFolders(false)" style="padding:5px 10px;font-size:0.78rem;">None</button>
         </div>
-        <div class="proj-list" id="projList"></div>
-        <button class="success" onclick="saveConfig()">Save Settings & Projects</button>
+        <div class="folder-list" id="dFolderList"></div>
+        <button class="success" onclick="saveFromDashboard()">Save Settings & Folders</button>
       </div>
     </div>
 
@@ -184,7 +272,12 @@
 
   <script>
     const consoleBox = document.getElementById('consoleBox');
+    const ENV_KEYS = ['RCLONE_REMOTE','RCLONE_BACKUP_DIR','BACKUP_INTERVAL_MIN','VM_SLUG','VM_SNAPSHOT','SYNC_GIT_AUTH','LOCAL_GEMINI_DIR','LOCAL_PROJECTS_DIR'];
     let currentState = null;
+    let wizardStep = 1;
+    let selectedSet = new Set();
+    let customFolders = [];
+    let forceWizard = false;
 
     function appendLog(text) {
       if (consoleBox.textContent === 'Ready.') consoleBox.textContent = '';
@@ -197,12 +290,38 @@
       document.getElementById('authBanner').style.display = 'none';
     }
 
+    function openWizard() {
+      forceWizard = true;
+      setWizardStep(1);
+      document.getElementById('wizardView').classList.remove('hidden');
+      document.getElementById('dashboardView').classList.add('hidden');
+    }
+
+    function setWizardStep(step) {
+      wizardStep = step;
+      for (let i = 1; i <= 4; i++) {
+        document.getElementById('wPane' + i).classList.toggle('hidden', i !== step);
+        const tab = document.getElementById('ws' + i);
+        tab.classList.toggle('active', i === step);
+        tab.classList.toggle('done', i < step);
+      }
+      if (step === 4) {
+        const count = selectedSet.size;
+        document.getElementById('wSummary').innerHTML =
+          `• Remote: <b>${document.getElementById('w_RCLONE_REMOTE').value}:${document.getElementById('w_RCLONE_BACKUP_DIR').value}</b><br>` +
+          `• VM Slug: <b>${document.getElementById('w_VM_SLUG').value}</b> (${document.getElementById('w_VM_SNAPSHOT').value})<br>` +
+          `• Auto-Backup: <b>Every ${document.getElementById('w_BACKUP_INTERVAL_MIN').value} min</b><br>` +
+          `• Selected Folders: <b>${count}</b>`;
+      }
+    }
+
     function applyState(st) {
       currentState = st;
       document.getElementById('verBadge').textContent = 'v' + st.version;
       document.getElementById('dotRclone').classList.toggle('ok', st.rclone.installed);
       document.getElementById('txtRclone').textContent = st.rclone.installed ? 'rclone OK' : 'rclone missing';
       document.getElementById('btnInstallRclone').disabled = st.rclone.installed;
+      document.getElementById('wBtnInstallRclone').disabled = st.rclone.installed;
 
       const hasDrive = st.rclone.remotes.length > 0;
       document.getElementById('dotGdrive').classList.toggle('ok', hasDrive);
@@ -212,47 +331,111 @@
       document.getElementById('txtFreestyle').textContent = st.freestyle.loggedIn ? 'Freestyle OK' : 'Freestyle logged out';
 
       document.getElementById('dotConfig').classList.toggle('ok', st.envExists);
-      document.getElementById('txtConfig').textContent = st.envExists ? 'Config saved' : 'Not configured';
+      document.getElementById('txtConfig').textContent = st.envExists ? 'Config saved' : 'Setup needed';
 
-      for (const k of ['RCLONE_REMOTE','RCLONE_BACKUP_DIR','BACKUP_INTERVAL_MIN','VM_SLUG','VM_SNAPSHOT','SYNC_GIT_AUTH','LOCAL_GEMINI_DIR','LOCAL_PROJECTS_DIR']) {
-        const el = document.getElementById('f_' + k);
-        if (el && st.env[k] !== undefined) el.value = st.env[k];
+      for (const k of ENV_KEYS) {
+        if (st.env[k] !== undefined) {
+          const dEl = document.getElementById('f_' + k);
+          const wEl = document.getElementById('w_' + k);
+          if (dEl) dEl.value = st.env[k];
+          if (wEl) wEl.value = st.env[k];
+        }
       }
 
-      const list = document.getElementById('projList');
-      list.innerHTML = '';
-      const selSet = new Set(st.envExists ? st.projects.selected : st.projects.all);
-      for (const p of st.projects.all) {
-        const lbl = document.createElement('label');
-        lbl.className = 'proj-item';
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.value = p;
-        cb.checked = selSet.has(p);
-        cb.onchange = updateProjCount;
-        lbl.appendChild(cb);
-        lbl.appendChild(document.createTextNode(p));
-        list.appendChild(lbl);
+      // No pre-selected defaults when not yet configured!
+      if (st.envExists) {
+        selectedSet = new Set(st.projects.selected);
+      } else {
+        selectedSet = new Set();
       }
-      updateProjCount();
+      for (const c of (st.projects.custom || [])) {
+        if (!customFolders.includes(c)) customFolders.push(c);
+      }
+
+      renderFolderLists();
+
+      const showWiz = forceWizard || !st.envExists;
+      document.getElementById('wizardView').classList.toggle('hidden', !showWiz);
+      document.getElementById('dashboardView').classList.toggle('hidden', showWiz);
+      if (showWiz) setWizardStep(wizardStep);
     }
 
-    function updateProjCount() {
-      const checked = document.querySelectorAll('#projList input:checked').length;
-      document.getElementById('projCount').textContent = checked;
+    function getAllFolderItems() {
+      const base = currentState ? currentState.env.LOCAL_PROJECTS_DIR : '';
+      const items = [];
+      for (const name of (currentState?.projects?.all || [])) {
+        items.push({ value: name, label: name, fullPath: base + '/' + name });
+      }
+      for (const full of customFolders) {
+        const parts = full.split('/').filter(Boolean);
+        items.push({ value: full, label: parts[parts.length - 1] || full, fullPath: full });
+      }
+      return items;
     }
 
-    function toggleAllProjects(val) {
-      document.querySelectorAll('#projList input[type="checkbox"]').forEach(cb => cb.checked = val);
-      updateProjCount();
+    function renderFolderLists() {
+      const filter = (document.getElementById('wFilter')?.value || '').toLowerCase();
+      const items = getAllFolderItems().filter(it =>
+        !filter || it.label.toLowerCase().includes(filter) || it.fullPath.toLowerCase().includes(filter)
+      );
+
+      for (const containerId of ['wFolderList', 'dFolderList']) {
+        const box = document.getElementById(containerId);
+        box.innerHTML = '';
+        if (items.length === 0) {
+          box.innerHTML = '<div class="muted" style="padding:10px;">No folders found. Click "+ Add Custom Folder" to pick one.</div>';
+          continue;
+        }
+        for (const it of items) {
+          const row = document.createElement('label');
+          row.className = 'folder-row';
+          const left = document.createElement('span');
+          left.className = 'folder-left';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = selectedSet.has(it.value);
+          cb.onchange = () => {
+            if (cb.checked) selectedSet.add(it.value);
+            else selectedSet.delete(it.value);
+            renderFolderLists();
+          };
+          left.appendChild(cb);
+          left.appendChild(document.createTextNode(it.label));
+          const pathSpan = document.createElement('span');
+          pathSpan.className = 'folder-path';
+          pathSpan.textContent = it.fullPath;
+          row.appendChild(left);
+          row.appendChild(pathSpan);
+          box.appendChild(row);
+        }
+      }
+      document.getElementById('wProjCount').textContent = selectedSet.size + ' selected';
+      document.getElementById('projCount').textContent = selectedSet.size;
     }
 
-    async function saveConfig() {
+    function toggleAllFolders(val) {
+      if (val) {
+        for (const it of getAllFolderItems()) selectedSet.add(it.value);
+      } else {
+        selectedSet.clear();
+      }
+      renderFolderLists();
+    }
+
+    async function browseCustomFolder() {
+      const res = await fetch('/api/browse-folder');
+      const data = await res.json();
+      if (data.path) {
+        if (!customFolders.includes(data.path)) customFolders.push(data.path);
+        selectedSet.add(data.path);
+        renderFolderLists();
+      }
+    }
+
+    async function saveConfigFromPrefix(prefix) {
       const env = {};
-      for (const k of ['RCLONE_REMOTE','RCLONE_BACKUP_DIR','BACKUP_INTERVAL_MIN','VM_SLUG','VM_SNAPSHOT','SYNC_GIT_AUTH','LOCAL_GEMINI_DIR','LOCAL_PROJECTS_DIR']) {
-        env[k] = document.getElementById('f_' + k).value;
-      }
-      const projects = Array.from(document.querySelectorAll('#projList input:checked')).map(cb => cb.value);
+      for (const k of ENV_KEYS) env[k] = document.getElementById(prefix + k).value;
+      const projects = Array.from(selectedSet);
       const res = await fetch('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -260,10 +443,14 @@
       });
       const data = await res.json();
       if (data.ok) {
+        forceWizard = false;
         applyState(data.state);
-        appendLog('\n[+] Settings and ' + projects.length + ' project(s) saved.\n');
+        appendLog('\n[+] Settings and ' + projects.length + ' folder(s) saved.\n');
       }
     }
+
+    function finishWizard() { saveConfigFromPrefix('w_'); }
+    function saveFromDashboard() { saveConfigFromPrefix('f_'); }
 
     async function postAction(url, body = {}) {
       document.getElementById('authBanner').style.display = 'none';
@@ -276,9 +463,7 @@
       if (data.error) appendLog('\n[!] ' + data.error + '\n');
     }
 
-    function runCmd(cmd, args = []) {
-      postAction('/api/run', { cmd, args });
-    }
+    function runCmd(cmd, args = []) { postAction('/api/run', { cmd, args }); }
 
     function runAccount(action) {
       const name = document.getElementById('acctName').value.trim();
@@ -289,15 +474,14 @@
     const es = new EventSource('/api/stream');
     es.addEventListener('state', e => applyState(JSON.parse(e.data)));
     es.addEventListener('job_start', e => {
-      const d = JSON.parse(e.data);
-      appendLog('\n=== Running: ' + d.name + ' ===\n');
+      appendLog('\n=== Running: ' + JSON.parse(e.data).name + ' ===\n');
     });
     es.addEventListener('log', e => appendLog(JSON.parse(e.data).text));
     es.addEventListener('auth_url', e => {
-      const d = JSON.parse(e.data);
       const link = document.getElementById('authLink');
-      link.href = d.url;
-      link.textContent = d.url;
+      const url = JSON.parse(e.data).url;
+      link.href = url;
+      link.textContent = url;
       document.getElementById('authBanner').style.display = 'block';
     });
     es.addEventListener('job_end', e => {

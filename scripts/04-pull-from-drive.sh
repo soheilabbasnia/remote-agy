@@ -21,9 +21,23 @@ for arg in "$@"; do
   esac
 done
 
+resolve_local_dir() {
+  local proj="$1"
+  if [[ -f "$PROJECTS_LIST_FILE" ]]; then
+    local match
+    match="$(grep -E "^/.*/${proj}$" "$PROJECTS_LIST_FILE" | head -n 1 || true)"
+    if [[ -n "$match" ]]; then
+      echo "$match"
+      return 0
+    fi
+  fi
+  echo "${LOCAL_PROJECTS_DIR}/${proj}"
+}
+
 sync_git_project() {
   local proj="$1"
-  local local_dir="${LOCAL_PROJECTS_DIR}/${proj}"
+  local local_dir
+  local_dir="$(resolve_local_dir "$proj")"
   local mirror_dir="${MIRROR_ROOT}/projects/${proj}"
 
   mkdir -p "$mirror_dir"
@@ -136,12 +150,13 @@ for proj in "${REMOTE_PROJECTS[@]}"; do
   if rclone lsf "${SRC_BASE}/projects/${proj}/.git" >/dev/null 2>&1; then
     sync_git_project "$proj"
   else
+    local_target="$(resolve_local_dir "$proj")"
     info "Non-Git project '${proj}': checking newer/changed files..."
     if $DRY_ONLY; then
-      rclone copy --update "${SRC_BASE}/projects/${proj}" "${LOCAL_PROJECTS_DIR}/${proj}" "${RCLONE_COMMON[@]}" --dry-run || true
+      rclone copy --update "${SRC_BASE}/projects/${proj}" "$local_target" "${RCLONE_COMMON[@]}" --dry-run || true
     elif confirm "Update non-Git project '${proj}' (newer files only)?" "Y"; then
-      mkdir -p "${LOCAL_PROJECTS_DIR}/${proj}"
-      rclone copy --update "${SRC_BASE}/projects/${proj}" "${LOCAL_PROJECTS_DIR}/${proj}" "${RCLONE_COMMON[@]}"
+      mkdir -p "$local_target"
+      rclone copy --update "${SRC_BASE}/projects/${proj}" "$local_target" "${RCLONE_COMMON[@]}"
       checklist ok "$proj" "Updated"
     else
       checklist skip "$proj" "Skipped by user"

@@ -44,11 +44,17 @@ if [[ -s "$PROJECTS_LIST_FILE" ]]; then
   idx=0
   for proj in "${PROJ_LIST[@]}"; do
     idx=$((idx + 1))
-    SRC_PROJ="${LOCAL_PROJECTS_DIR}/${proj}"
+    if [[ "$proj" == /* ]]; then
+      SRC_PROJ="$proj"
+      DEST_NAME="$(basename "$proj")"
+    else
+      SRC_PROJ="${LOCAL_PROJECTS_DIR}/${proj}"
+      DEST_NAME="$proj"
+    fi
     if [[ -d "$SRC_PROJ" ]]; then
-      info "[${idx}/${TOTAL_PROJS}] Syncing project: ${proj}"
-      rclone sync "$SRC_PROJ" "${DEST_BASE}/projects/${proj}" "${RCLONE_COMMON[@]}" "${DRY_RUN_FLAG[@]}"
-      checklist ok "$proj" "Synced"
+      info "[${idx}/${TOTAL_PROJS}] Syncing folder: ${SRC_PROJ}"
+      rclone sync "$SRC_PROJ" "${DEST_BASE}/projects/${DEST_NAME}" "${RCLONE_COMMON[@]}" "${DRY_RUN_FLAG[@]}"
+      checklist ok "$DEST_NAME" "$SRC_PROJ"
       SYNCED_PROJS=$((SYNCED_PROJS + 1))
     else
       checklist skip "$proj" "Not found locally: ${SRC_PROJ}"
