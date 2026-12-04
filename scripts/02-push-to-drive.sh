@@ -36,8 +36,11 @@ else
   checklist skip "~/.gemini" "Directory not found: ${LOCAL_GEMINI_DIR}"
 fi
 
-step_bar 2 4 "Syncing Selected Projects -> Drive"
+step_bar 2 4 "Syncing Selected Projects (Git-first -> Drive)"
 SYNCED_PROJS=0
+GIT_REPOS_TMP="$(mktemp)"
+trap 'rm -f "$GIT_REPOS_TMP"' EXIT
+
 if [[ -s "$PROJECTS_LIST_FILE" ]]; then
   mapfile -t PROJ_LIST < <(grep -v '^[[:space:]]*$' "$PROJECTS_LIST_FILE" || true)
   TOTAL_PROJS=${#PROJ_LIST[@]}
@@ -52,10 +55,21 @@ if [[ -s "$PROJECTS_LIST_FILE" ]]; then
       DEST_NAME="$proj"
     fi
     if [[ -d "$SRC_PROJ" ]]; then
-      info "[${idx}/${TOTAL_PROJS}] Syncing folder: ${SRC_PROJ}"
-      rclone sync "$SRC_PROJ" "${DEST_BASE}/projects/${DEST_NAME}" "${RCLONE_COMMON[@]}" "${DRY_RUN_FLAG[@]}"
-      checklist ok "$DEST_NAME" "$SRC_PROJ"
-      SYNCED_PROJS=$((SYNCED_PROJS + 1))
+      ORIGIN_URL=""
+      if [[ -d "${SRC_PROJ}/.git" ]] && command -v git >/dev/null 2>&1; then
+        ORIGIN_URL="$(git -C "$SRC_PROJ" remote get-url origin 2>/dev/null || true)"
+      fi
+      if [[ -n "$ORIGIN_URL" ]]; then
+        BRANCH="$(git -C "$SRC_PROJ" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")"
+        echo "${DEST_NAME}|${ORIGIN_URL}|${BRANCH}" >> "$GIT_REPOS_TMP"
+        checklist ok "$DEST_NAME" "Git origin (${ORIGIN_URL}) -> VM clones directly (0 MB upload)"
+        SYNCED_PROJS=$((SYNCED_PROJS + 1))
+      else
+        info "[${idx}/${TOTAL_PROJS}] Uploading non-Git/local folder: ${SRC_PROJ}"
+        rclone sync "$SRC_PROJ" "${DEST_BASE}/projects/${DEST_NAME}" "${RCLONE_COMMON[@]}" "${DRY_RUN_FLAG[@]}"
+        checklist ok "$DEST_NAME" "Uploaded to Drive"
+        SYNCED_PROJS=$((SYNCED_PROJS + 1))
+      fi
     else
       checklist skip "$proj" "Not found locally: ${SRC_PROJ}"
     fi
@@ -81,6 +95,7 @@ fi
 step_bar 4 4 "Uploading Sync Metadata"
 rclone copyto "$EXCLUDES_FILE" "${DEST_BASE}/meta/excludes.txt" "${DRY_RUN_FLAG[@]}"
 rclone copyto "$PROJECTS_LIST_FILE" "${DEST_BASE}/meta/sync-projects.txt" "${DRY_RUN_FLAG[@]}"
+rclone copyto "$GIT_REPOS_TMP" "${DEST_BASE}/meta/git-repos.txt" "${DRY_RUN_FLAG[@]}"
 rclone sync "${ROOT_DIR}/scripts/vm" "${DEST_BASE}/meta/vm-scripts" "${DRY_RUN_FLAG[@]}"
 checklist ok "Metadata & VM scripts" "Uploaded"
 

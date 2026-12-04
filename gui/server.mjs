@@ -90,6 +90,18 @@ function getFreestyleInfo() {
   }
 }
 
+function detectGitInfo(dirPath) {
+  const gitConfig = path.join(dirPath, '.git', 'config');
+  const hasGit = fs.existsSync(path.join(dirPath, '.git'));
+  if (!hasGit || !fs.existsSync(gitConfig)) return { hasGit, hasOrigin: false };
+  try {
+    const raw = fs.readFileSync(gitConfig, 'utf8');
+    return { hasGit: true, hasOrigin: raw.includes('[remote "origin"]') };
+  } catch {
+    return { hasGit: true, hasOrigin: false };
+  }
+}
+
 function getProjectsInfo(projectsDir) {
   let all = [];
   if (fs.existsSync(projectsDir)) {
@@ -97,7 +109,7 @@ function getProjectsInfo(projectsDir) {
       .filter(d => d.isDirectory() && !d.name.startsWith('.'))
       .map(d => ({
         name: d.name,
-        hasGit: fs.existsSync(path.join(projectsDir, d.name, '.git')),
+        ...detectGitInfo(path.join(projectsDir, d.name)),
       }))
       .sort((a, b) => a.name.localeCompare(b.name));
   }
@@ -110,7 +122,7 @@ function getProjectsInfo(projectsDir) {
   }
   const custom = selected
     .filter(s => s.startsWith('/'))
-    .map(p => ({ path: p, hasGit: fs.existsSync(path.join(p, '.git')) }));
+    .map(p => ({ path: p, ...detectGitInfo(p) }));
   return { all, custom, selected };
 }
 

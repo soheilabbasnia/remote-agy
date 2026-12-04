@@ -29,15 +29,7 @@ else
   echo "[WARN] No gemini backup found at ${SRC_BASE}/gemini"
 fi
 
-# 2. Restore ~/Projects
-mkdir -p "${HOME}/Projects"
-if rclone lsf "${SRC_BASE}/projects" >/dev/null 2>&1; then
-  rclone sync "${SRC_BASE}/projects" "${HOME}/Projects" "${RCLONE_COMMON[@]}"
-else
-  echo "[WARN] No projects backup found at ${SRC_BASE}/projects"
-fi
-
-# 3. Restore Git auth if enabled
+# 2. Restore Git auth first (so SSH keys are ready for git clone)
 if [[ "$SYNC_GIT_AUTH" == "yes" ]] && rclone lsf "${SRC_BASE}/git-auth" >/dev/null 2>&1; then
   rclone copyto "${SRC_BASE}/git-auth/.gitconfig" "${HOME}/.gitconfig" 2>/dev/null || true
   if rclone lsf "${SRC_BASE}/git-auth/.ssh" >/dev/null 2>&1; then
@@ -48,7 +40,29 @@ if [[ "$SYNC_GIT_AUTH" == "yes" ]] && rclone lsf "${SRC_BASE}/git-auth" >/dev/nu
     find "${HOME}/.ssh" -maxdepth 1 -type f -name '*.pub' -exec chmod 644 {} +
     [[ -f "${HOME}/.ssh/config" ]] && chmod 600 "${HOME}/.ssh/config"
     [[ -f "${HOME}/.ssh/known_hosts" ]] && chmod 644 "${HOME}/.ssh/known_hosts"
+    ssh-keyscan -H github.com gitlab.com 2>/dev/null >> "${HOME}/.ssh/known_hosts" || true
   fi
+fi
+
+# 3. Clone Git repositories directly from Git origin (Git -> VM -> Drive)
+mkdir -p "${HOME}/Projects" "$VM_SYNC_DIR"
+if rclone copyto "${SRC_BASE}/meta/git-repos.txt" "${VM_SYNC_DIR}/git-repos.txt" 2>/dev/null && [[ -s "${VM_SYNC_DIR}/git-repos.txt" ]]; then
+  while IFS='|' read -r repo_name repo_url repo_branch; do
+    [[ -z "$repo_name" || -z "$repo_url" ]] && continue
+    target="${HOME}/Projects/${repo_name}"
+    if [[ -d "${target}/.git" ]]; then
+      echo "Fetching existing Git repo: ${repo_name}"
+      git -C "$target" fetch origin || true
+    else
+      echo "Cloning ${repo_name} directly from Git (${repo_url})..."
+      git clone -b "${repo_branch:-main}" "$repo_url" "$target" || git clone "$repo_url" "$target" || echo "[WARN] Failed to clone ${repo_name}"
+    fi
+  done < "${VM_SYNC_DIR}/git-repos.txt"
+fi
+
+# 4. Restore non-Git / Drive-backed projects
+if rclone lsf "${SRC_BASE}/projects" >/dev/null 2>&1; then
+  rclone copy --update "${SRC_BASE}/projects" "${HOME}/Projects" "${RCLONE_COMMON[@]}"
 fi
 
 # 4. Restore Antigravity multi-account profiles if present

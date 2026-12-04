@@ -234,7 +234,7 @@
             <span class="action-title">1. Upload to Google Drive</span>
             <span class="badge">Client → Drive</span>
           </div>
-          <div class="action-desc">Uploads ~/.gemini, selected folders (with .git history), and Git/SSH keys so both Drive & VM stay synced.</div>
+          <div class="action-desc">Uploads ~/.gemini, Git/SSH keys, and non-Git folders. Repos with Git origin are only registered so the VM clones them directly (0 MB upload!).</div>
           <div class="btn-row">
             <button class="success" onclick="runCmd('push')">↑ Push to Drive</button>
             <button onclick="runCmd('push', ['--dry-run'])">Preview (Dry Run)</button>
@@ -468,13 +468,15 @@
       for (const entry of (currentState?.projects?.all || [])) {
         const name = typeof entry === 'string' ? entry : entry.name;
         const hasGit = typeof entry === 'object' ? Boolean(entry.hasGit) : false;
-        items.push({ value: name, label: name, fullPath: base + '/' + name, hasGit });
+        const hasOrigin = typeof entry === 'object' ? Boolean(entry.hasOrigin) : false;
+        items.push({ value: name, label: name, fullPath: base + '/' + name, hasGit, hasOrigin });
       }
       for (const entry of customFolders) {
         const full = typeof entry === 'string' ? entry : entry.path;
         const hasGit = typeof entry === 'object' ? Boolean(entry.hasGit) : false;
+        const hasOrigin = typeof entry === 'object' ? Boolean(entry.hasOrigin) : false;
         const parts = full.split('/').filter(Boolean);
-        items.push({ value: full, label: parts[parts.length - 1] || full, fullPath: full, hasGit });
+        items.push({ value: full, label: parts[parts.length - 1] || full, fullPath: full, hasGit, hasOrigin });
       }
       return items;
     }
@@ -509,10 +511,12 @@
           left.appendChild(document.createTextNode(it.label));
           const tag = document.createElement('span');
           tag.className = 'badge';
-          tag.style.cssText = it.hasGit
+          tag.style.cssText = it.hasOrigin
             ? 'font-size:0.68rem;padding:1px 7px;background:rgba(34,197,94,0.14);color:#86efac;border-color:rgba(34,197,94,0.35);'
-            : 'font-size:0.68rem;padding:1px 7px;background:rgba(255,255,255,0.04);color:var(--muted);border-color:var(--border);';
-          tag.textContent = it.hasGit ? 'Git' : 'Folder';
+            : it.hasGit
+              ? 'font-size:0.68rem;padding:1px 7px;background:rgba(234,179,8,0.14);color:#fde047;border-color:rgba(234,179,8,0.35);'
+              : 'font-size:0.68rem;padding:1px 7px;background:rgba(255,255,255,0.04);color:var(--muted);border-color:var(--border);';
+          tag.textContent = it.hasOrigin ? 'Git → VM' : (it.hasGit ? 'Local Git' : 'Folder');
           left.appendChild(tag);
           row.appendChild(left);
           const right = document.createElement('span');
