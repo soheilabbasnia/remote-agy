@@ -144,13 +144,12 @@ function runBackgroundJob(name, cmd, args, extraEnv = {}) {
     return { error: `Another job is already running: ${activeJob.name}` };
   }
   const id = Date.now().toString();
-  activeJob = { id, name, status: 'running' };
-  broadcast('job_start', { id, name });
-
   const child = spawn(cmd, args, {
     cwd: ROOT_DIR,
     env: { ...process.env, RAGY_AUTO_YES: '1', ...extraEnv },
   });
+  activeJob = { id, name, status: 'running', child };
+  broadcast('job_start', { id, name });
 
   const handleChunk = (chunk, stream) => {
     const text = stripAnsi(chunk.toString('utf8'));
@@ -165,9 +164,11 @@ function runBackgroundJob(name, cmd, args, extraEnv = {}) {
   child.stderr.on('data', c => handleChunk(c, 'stderr'));
 
   child.on('close', code => {
-    activeJob.status = code === 0 ? 'done' : 'failed';
+    if (activeJob && activeJob.id === id) {
+      activeJob.status = code === 0 ? 'done' : 'failed';
+      activeJob = null;
+    }
     broadcast('job_end', { id, name, code, state: getState() });
-    activeJob = null;
   });
 
   return { ok: true, id };
@@ -262,6 +263,18 @@ const server = http.createServer(async (req, res) => {
     sseClients.add(res);
     req.on('close', () => sseClients.delete(res));
     return;
+  }
+
+  if (req.method === 'POST' && parsed.pathname === '/api/cancel') {
+    if (activeJob && activeJob.child) {
+      const name = activeJob.name;
+      activeJob.child.kill('SIGTERM');
+      activeJob = null;
+      broadcast('job_end', { id: 'cancelled', name, code: 130, state: getState() });
+      return sendJson(res, 200, { ok: true, cancelled: name });
+    }
+    activeJob = null;
+    return sendJson(res, 200, { ok: true });
   }
 
   if (req.method === 'POST' && parsed.pathname === '/api/install-rclone') {

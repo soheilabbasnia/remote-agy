@@ -319,7 +319,12 @@
     </div>
 
     <div class="card">
-      <h2>Live Output <button onclick="clearLog()" style="padding:4px 10px;font-size:0.75rem;">Clear</button></h2>
+      <h2>Live Output
+        <span class="btn-row">
+          <button id="btnCancelJob" class="rm-btn hidden" onclick="cancelJob()" style="padding:4px 10px;font-size:0.75rem;">Stop Running Job ✕</button>
+          <button onclick="clearLog()" style="padding:4px 10px;font-size:0.75rem;">Clear</button>
+        </span>
+      </h2>
       <div class="console" id="consoleBox">Ready.</div>
     </div>
   </div>
@@ -730,9 +735,20 @@
       runCmd('account', [action, name]);
     }
 
+    async function cancelJob() {
+      await fetch('/api/cancel', { method: 'POST' });
+      document.getElementById('btnCancelJob').classList.add('hidden');
+      appendLog('\n[!] Job cancelled.\n');
+    }
+
     const es = new EventSource('/api/stream');
-    es.addEventListener('state', e => applyState(JSON.parse(e.data)));
+    es.addEventListener('state', e => {
+      const st = JSON.parse(e.data);
+      document.getElementById('btnCancelJob').classList.toggle('hidden', !st.activeJob);
+      applyState(st);
+    });
     es.addEventListener('job_start', e => {
+      document.getElementById('btnCancelJob').classList.remove('hidden');
       appendLog('\n=== Running: ' + JSON.parse(e.data).name + ' ===\n');
     });
     es.addEventListener('log', e => appendLog(JSON.parse(e.data).text));
@@ -744,6 +760,7 @@
       document.getElementById('authBanner').style.display = 'block';
     });
     es.addEventListener('job_end', e => {
+      document.getElementById('btnCancelJob').classList.add('hidden');
       const d = JSON.parse(e.data);
       appendLog('\n=== Finished (' + (d.code === 0 ? 'OK' : 'Exit ' + d.code) + ') ===\n');
       applyState(d.state);
