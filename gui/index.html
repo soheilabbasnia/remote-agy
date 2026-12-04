@@ -150,6 +150,11 @@
       <a id="authLink" href="#" target="_blank" rel="noopener"></a>
     </div>
 
+    <div class="auth-banner hidden" id="sharedClientBanner" style="display:flex;align-items:center;justify-content:space-between;gap:12px;background:rgba(234,179,8,0.14);border-color:rgba(234,179,8,0.45);color:#fde047;">
+      <span>⚠ Google Drive is using rclone's slow shared Client ID (causes RATE_LIMIT_EXCEEDED).</span>
+      <button class="warn" onclick="openGdriveModal()" style="padding:6px 12px;font-size:0.8rem;white-space:nowrap;">Set Personal Client ID</button>
+    </div>
+
     <!-- INITIAL SETUP WIZARD -->
     <div class="card hidden" id="wizardView">
       <h2>Initial Setup Wizard</h2>
@@ -165,7 +170,7 @@
         <p class="muted">Install rclone (if missing) and connect your Google Drive & Freestyle accounts.</p>
         <div class="btn-row">
           <button id="wBtnInstallRclone" onclick="postAction('/api/install-rclone')">Install rclone</button>
-          <button class="primary" onclick="postAction('/api/rclone/connect', {name: 'gdrive'})">Connect Google Drive</button>
+          <button class="primary" onclick="openGdriveModal()">Connect Google Drive</button>
           <button class="primary" onclick="postAction('/api/freestyle/login')">Login Freestyle</button>
         </div>
         <div class="btn-row" style="justify-content:flex-end;margin-top:8px;">
@@ -460,6 +465,7 @@
       document.getElementById('txtGdrive').textContent = hasDrive
         ? (st.rclone.hasCustomClientId ? `Drive (${st.rclone.remotes[0]} • Fast)` : `Drive (${st.rclone.remotes[0]} • Shared)`)
         : 'Drive not connected';
+      document.getElementById('sharedClientBanner').classList.toggle('hidden', !hasDrive || st.rclone.hasCustomClientId);
 
       document.getElementById('dotFreestyle').classList.toggle('ok', st.freestyle.loggedIn);
       document.getElementById('txtFreestyle').textContent = st.freestyle.loggedIn ? 'Freestyle OK' : 'Freestyle logged out';
