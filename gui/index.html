@@ -288,6 +288,7 @@
             <input id="acctName" placeholder="Profile name (e.g. pro2)" style="flex:1;min-width:140px;" />
             <button onclick="runCmd('account', ['list'])">List</button>
             <button onclick="runAccount('save')">Save Current</button>
+            <button class="success" onclick="addNewAccount()">+ Add New</button>
             <button class="primary" onclick="runAccount('switch')">Switch</button>
           </div>
         </div>
@@ -792,6 +793,19 @@
       const name = document.getElementById('acctName').value.trim();
       if (!name) return alert('Please enter an account name.');
       runCmd('account', [action, name]);
+    }
+
+    async function addNewAccount() {
+      const name = document.getElementById('acctName').value.trim();
+      if (!name) return alert('Please enter a profile name (e.g. pro2).');
+      const res = await fetch('/api/account/add', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name })
+      });
+      const data = await res.json();
+      if (data.error) appendLog('\n[!] ' + data.error + '\n');
+      else appendLog(`\n[*] Opened Konsole for interactive login of '${name}'. Complete Google OAuth there.\n`);
     }
 
     async function cancelJob() {

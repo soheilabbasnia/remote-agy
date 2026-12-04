@@ -339,6 +339,19 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, state: getState() });
   }
 
+  if (req.method === 'POST' && parsed.pathname === '/api/account/add') {
+    const body = await readJsonBody(req);
+    const name = String(body.name || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!name) return sendJson(res, 400, { error: 'Account name is required (letters/numbers/-/_)' });
+    const ragyBin = path.join(ROOT_DIR, 'ragy');
+    const cmd = `if command -v konsole >/dev/null 2>&1; then nohup konsole -e bash -lc "'${ragyBin}' account add '${name}'; echo ''; read -p 'Press Enter to close...'" >/dev/null 2>&1 & elif command -v xterm >/dev/null 2>&1; then nohup xterm -e bash -lc "'${ragyBin}' account add '${name}'; read -p 'Press Enter...'" >/dev/null 2>&1 & else exit 2; fi`;
+    exec(cmd, { shell: '/bin/bash' }, (err) => {
+      if (err) return sendJson(res, 400, { error: `Open a terminal and run: ragy account add ${name}` });
+      sendJson(res, 200, { ok: true, launched: name });
+    });
+    return;
+  }
+
   if (req.method === 'POST' && parsed.pathname === '/api/run') {
     const body = await readJsonBody(req);
     const cmd = body.cmd;
