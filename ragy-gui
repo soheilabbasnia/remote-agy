@@ -6,20 +6,59 @@ ROOT_DIR="$(cd "$(dirname "$SOURCE_PATH")" && pwd)"
 PORT="${RAGY_GUI_PORT:-47921}"
 URL="http://127.0.0.1:${PORT}"
 
-if ! curl -fsS "${URL}/api/state" >/dev/null 2>&1; then
-  nohup node "${ROOT_DIR}/gui/server.mjs" >/tmp/remote-agy-gui.log 2>&1 &
-  for _ in $(seq 1 20); do
-    if curl -fsS "${URL}/api/state" >/dev/null 2>&1; then
-      break
-    fi
-    sleep 0.15
-  done
-fi
+stop_server() {
+  if pkill -f "[r]emote-agy/gui/server.mjs" 2>/dev/null; then
+    sleep 0.3
+    echo "[OK] remote-agy GUI server stopped."
+  else
+    echo "[INFO] remote-agy GUI server is not running."
+  fi
+}
 
-if command -v xdg-open >/dev/null 2>&1; then
-  xdg-open "$URL" >/dev/null 2>&1 &
-elif command -v firefox >/dev/null 2>&1; then
-  firefox "$URL" >/dev/null 2>&1 &
-else
-  echo "Open in browser: $URL"
-fi
+start_server() {
+  if ! curl -fsS "${URL}/api/state" >/dev/null 2>&1; then
+    nohup node "${ROOT_DIR}/gui/server.mjs" >/tmp/remote-agy-gui.log 2>&1 &
+    for _ in $(seq 1 20); do
+      if curl -fsS "${URL}/api/state" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.15
+    done
+  fi
+}
+
+open_browser() {
+  if command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$URL" >/dev/null 2>&1 &
+  elif command -v firefox >/dev/null 2>&1; then
+    firefox "$URL" >/dev/null 2>&1 &
+  else
+    echo "Open in browser: $URL"
+  fi
+}
+
+case "${1:-open}" in
+  kill|stop)
+    stop_server
+    ;;
+  restart)
+    stop_server
+    start_server
+    echo "[OK] remote-agy GUI server restarted at ${URL}"
+    ;;
+  status)
+    if curl -fsS "${URL}/api/state" >/dev/null 2>&1; then
+      echo "[OK] remote-agy GUI is running at ${URL}"
+    else
+      echo "[INFO] remote-agy GUI is not running."
+    fi
+    ;;
+  open|start|"")
+    start_server
+    open_browser
+    ;;
+  *)
+    echo "Usage: ragy-gui [open|kill|restart|status]"
+    exit 1
+    ;;
+esac
