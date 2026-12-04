@@ -14,9 +14,9 @@ usage() {
 
 ${BOLD}Commands:${NC}
   ${CYAN}init${NC}               Install dependencies, setup ~/.local/bin/{ragy,remote-agy}, & run wizard
-  ${CYAN}push [--dry-run]${NC}   Sync Laptop -> Google Drive (~/.gemini + selected Projects)
+  ${CYAN}push [--dry-run]${NC}   Sync Client -> Google Drive (~/.gemini + selected Projects)
   ${CYAN}provision${NC}          Create/configure Freestyle VM, restore from Drive, setup cron & agy
-  ${CYAN}pull [--dry-run]${NC}   Sync Google Drive -> Laptop (Git-aware incremental merge & diff preview)
+  ${CYAN}pull [--dry-run]${NC}   Sync Google Drive -> Sync Client (Git-aware incremental merge & diff preview)
   ${CYAN}account <action>${NC}   Manage multiple Pro accounts on VM (list | save <name> | add <name> | switch <name>)
   ${CYAN}backup-vm${NC}          Trigger an immediate VM -> Google Drive backup
   ${CYAN}status${NC}             Check VM status, tmux 'agy' session, and last backup log

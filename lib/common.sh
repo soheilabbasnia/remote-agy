@@ -28,7 +28,7 @@ header()  { echo -e "\n  ${BOLD}${CYAN}── $* ──────────�
 die()     { error "$*"; exit 1; }
 
 print_banner() {
-  echo -e "\n  ${GREEN}${BOLD}remote-agy (ragy)${NC} ${DIM}v${VERSION}${NC} — ${CYAN}Laptop <-> Drive <-> Freestyle VM${NC}\n"
+  echo -e "\n  ${GREEN}${BOLD}remote-agy (ragy)${NC} ${DIM}v${VERSION}${NC} — ${CYAN}Sync Client <-> Drive <-> Freestyle VM${NC}\n"
 }
 
 # Usage: print_panel "Title" "Label1|Value1" "Label2|Value2" ...
