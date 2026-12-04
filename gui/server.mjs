@@ -1,0 +1,268 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn, execSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, '..');
+const ENV_FILE = path.join(ROOT_DIR, '.env');
+const PROJECTS_LIST_FILE = path.join(ROOT_DIR, '.sync-projects.txt');
+const VERSION_FILE = path.join(ROOT_DIR, 'VERSION');
+const HOME = os.homedir();
+
+const PORT = Number(process.env.RAGY_GUI_PORT || 47921);
+
+let activeJob = null;
+const sseClients = new Set();
+
+function broadcast(event, data) {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const res of sseClients) {
+    res.write(payload);
+  }
+}
+
+function stripAnsi(str) {
+  return str.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
+}
+
+function readVersion() {
+  try {
+    return fs.readFileSync(VERSION_FILE, 'utf8').trim();
+  } catch {
+    return '0.5.0';
+  }
+}
+
+function parseEnv() {
+  const defaults = {
+    VM_SLUG: 'agy-vm',
+    VM_SNAPSHOT: 'freestyle/ubuntu',
+    FREESTYLE_TEAM: '',
+    FREESTYLE_API_KEY: '',
+    RCLONE_REMOTE: 'gdrive',
+    RCLONE_BACKUP_DIR: 'freestyle-agy-backup',
+    BACKUP_INTERVAL_MIN: '30',
+    ORIGINAL_HOME: HOME,
+    LOCAL_PROJECTS_DIR: path.join(HOME, 'Projects'),
+    LOCAL_GEMINI_DIR: path.join(HOME, '.gemini'),
+    SYNC_GIT_AUTH: 'yes',
+  };
+  if (!fs.existsSync(ENV_FILE)) return { exists: false, values: defaults };
+  const raw = fs.readFileSync(ENV_FILE, 'utf8');
+  const values = { ...defaults };
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let val = trimmed.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    values[key] = val;
+  }
+  return { exists: true, values };
+}
+
+function getRcloneInfo() {
+  try {
+    const ver = execSync('rclone --version', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).split('\n')[0].trim();
+    const remotesRaw = execSync('rclone listremotes', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const remotes = remotesRaw.split('\n').map(s => s.trim().replace(/:$/, '')).filter(Boolean);
+    return { installed: true, version: ver, remotes };
+  } catch {
+    return { installed: false, version: null, remotes: [] };
+  }
+}
+
+function getFreestyleInfo() {
+  const cfgPath = path.join(HOME, '.freestyle', 'config.json');
+  if (!fs.existsSync(cfgPath)) return { loggedIn: false, info: null };
+  try {
+    const data = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    return { loggedIn: Boolean(data && Object.keys(data).length), info: data.email || data.user || 'Authenticated' };
+  } catch {
+    return { loggedIn: true, info: 'Authenticated' };
+  }
+}
+
+function getProjectsInfo(projectsDir) {
+  let all = [];
+  if (fs.existsSync(projectsDir)) {
+    all = fs.readdirSync(projectsDir, { withFileTypes: true })
+      .filter(d => d.isDirectory() && !d.name.startsWith('.'))
+      .map(d => d.name)
+      .sort();
+  }
+  let selected = [];
+  if (fs.existsSync(PROJECTS_LIST_FILE)) {
+    selected = fs.readFileSync(PROJECTS_LIST_FILE, 'utf8')
+      .split('\n')
+      .map(s => s.trim())
+      .filter(Boolean);
+  }
+  return { all, selected };
+}
+
+function getState() {
+  const env = parseEnv();
+  return {
+    version: readVersion(),
+    rclone: getRcloneInfo(),
+    freestyle: getFreestyleInfo(),
+    env: env.values,
+    envExists: env.exists,
+    projects: getProjectsInfo(env.values.LOCAL_PROJECTS_DIR),
+    activeJob: activeJob ? { id: activeJob.id, name: activeJob.name, status: activeJob.status } : null,
+  };
+}
+
+function runBackgroundJob(name, cmd, args, extraEnv = {}) {
+  if (activeJob && activeJob.status === 'running') {
+    return { error: `Another job is already running: ${activeJob.name}` };
+  }
+  const id = Date.now().toString();
+  activeJob = { id, name, status: 'running' };
+  broadcast('job_start', { id, name });
+
+  const child = spawn(cmd, args, {
+    cwd: ROOT_DIR,
+    env: { ...process.env, RAGY_AUTO_YES: '1', ...extraEnv },
+  });
+
+  const handleChunk = (chunk, stream) => {
+    const text = stripAnsi(chunk.toString('utf8'));
+    broadcast('log', { id, stream, text });
+    const urlMatch = text.match(/https:\/\/[^\s]+/);
+    if (urlMatch) {
+      broadcast('auth_url', { id, url: urlMatch[0] });
+    }
+  };
+
+  child.stdout.on('data', c => handleChunk(c, 'stdout'));
+  child.stderr.on('data', c => handleChunk(c, 'stderr'));
+
+  child.on('close', code => {
+    activeJob.status = code === 0 ? 'done' : 'failed';
+    broadcast('job_end', { id, name, code, state: getState() });
+    activeJob = null;
+  });
+
+  return { ok: true, id };
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', chunk => {
+      body += chunk;
+      if (body.length > 1e6) reject(new Error('Body too large'));
+    });
+    req.on('end', () => {
+      try {
+        resolve(body ? JSON.parse(body) : {});
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
+function sendJson(res, status, data) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(data));
+}
+
+const server = http.createServer(async (req, res) => {
+  const parsed = new URL(req.url, `http://127.0.0.1:${PORT}`);
+
+  if (req.method === 'GET' && parsed.pathname === '/') {
+    const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(html);
+    return;
+  }
+
+  if (req.method === 'GET' && parsed.pathname === '/api/state') {
+    return sendJson(res, 200, getState());
+  }
+
+  if (req.method === 'GET' && parsed.pathname === '/api/stream') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+    res.write(`event: state\ndata: ${JSON.stringify(getState())}\n\n`);
+    sseClients.add(res);
+    req.on('close', () => sseClients.delete(res));
+    return;
+  }
+
+  if (req.method === 'POST' && parsed.pathname === '/api/install-rclone') {
+    const job = runBackgroundJob(
+      'Install rclone',
+      'bash',
+      ['-lc', 'if command -v pkexec >/dev/null 2>&1; then pkexec bash -c "curl -fsSL https://rclone.org/install.sh | bash"; else curl -fsSL https://rclone.org/install.sh | sudo bash; fi']
+    );
+    return sendJson(res, job.error ? 409 : 200, job);
+  }
+
+  if (req.method === 'POST' && parsed.pathname === '/api/rclone/connect') {
+    const body = await readJsonBody(req);
+    const name = (body.name || 'gdrive').replace(/[^a-zA-Z0-9_-]/g, '');
+    const job = runBackgroundJob('Connect Google Drive (OAuth)', 'rclone', ['config', 'create', name, 'drive']);
+    return sendJson(res, job.error ? 409 : 200, job);
+  }
+
+  if (req.method === 'POST' && parsed.pathname === '/api/freestyle/login') {
+    const job = runBackgroundJob('Freestyle Login', 'npx', ['-y', 'freestyle@latest', 'login']);
+    return sendJson(res, job.error ? 409 : 200, job);
+  }
+
+  if (req.method === 'POST' && parsed.pathname === '/api/config') {
+    const body = await readJsonBody(req);
+    const v = body.env || {};
+    const content = [
+      '# Generated by remote-agy GUI',
+      `VM_SLUG="${v.VM_SLUG || 'agy-vm'}"`,
+      `VM_SNAPSHOT="${v.VM_SNAPSHOT || 'freestyle/ubuntu'}"`,
+      `FREESTYLE_TEAM="${v.FREESTYLE_TEAM || ''}"`,
+      `FREESTYLE_API_KEY="${v.FREESTYLE_API_KEY || ''}"`,
+      `RCLONE_REMOTE="${v.RCLONE_REMOTE || 'gdrive'}"`,
+      `RCLONE_BACKUP_DIR="${v.RCLONE_BACKUP_DIR || 'freestyle-agy-backup'}"`,
+      `BACKUP_INTERVAL_MIN="${v.BACKUP_INTERVAL_MIN || '30'}"`,
+      `ORIGINAL_HOME="${HOME}"`,
+      `LOCAL_PROJECTS_DIR="${v.LOCAL_PROJECTS_DIR || path.join(HOME, 'Projects')}"`,
+      `LOCAL_GEMINI_DIR="${v.LOCAL_GEMINI_DIR || path.join(HOME, '.gemini')}"`,
+      `SYNC_GIT_AUTH="${v.SYNC_GIT_AUTH === 'no' ? 'no' : 'yes'}"`,
+      '',
+    ].join('\n');
+    fs.writeFileSync(ENV_FILE, content, { mode: 0o600 });
+    const projs = Array.isArray(body.projects) ? body.projects : [];
+    fs.writeFileSync(PROJECTS_LIST_FILE, projs.join('\n') + (projs.length ? '\n' : ''));
+    return sendJson(res, 200, { ok: true, state: getState() });
+  }
+
+  if (req.method === 'POST' && parsed.pathname === '/api/run') {
+    const body = await readJsonBody(req);
+    const cmd = body.cmd;
+    const args = Array.isArray(body.args) ? body.args.map(String) : [];
+    const allowed = new Set(['push', 'provision', 'pull', 'backup-vm', 'status', 'account']);
+    if (!allowed.has(cmd)) {
+      return sendJson(res, 400, { error: 'Invalid command' });
+    }
+    const job = runBackgroundJob(`ragy ${[cmd, ...args].join(' ')}`, path.join(ROOT_DIR, 'ragy'), [cmd, ...args]);
+    return sendJson(res, job.error ? 409 : 200, job);
+  }
+
+  sendJson(res, 404, { error: 'Not found' });
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`remote-agy GUI running at http://127.0.0.1:${PORT}`);
+});

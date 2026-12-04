@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SOURCE_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT_DIR="$(cd "$(dirname "$SOURCE_PATH")" && pwd)"
+PORT="${RAGY_GUI_PORT:-47921}"
+URL="http://127.0.0.1:${PORT}"
+
+if ! curl -fsS "${URL}/api/state" >/dev/null 2>&1; then
+  nohup node "${ROOT_DIR}/gui/server.mjs" >/tmp/remote-agy-gui.log 2>&1 &
+  for _ in $(seq 1 20); do
+    if curl -fsS "${URL}/api/state" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.15
+  done
+fi
+
+if command -v xdg-open >/dev/null 2>&1; then
+  xdg-open "$URL" >/dev/null 2>&1 &
+elif command -v firefox >/dev/null 2>&1; then
+  firefox "$URL" >/dev/null 2>&1 &
+else
+  echo "Open in browser: $URL"
+fi

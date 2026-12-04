@@ -128,7 +128,11 @@ confirm() {
   local prompt="${1:-Proceed?}"
   local default="${2:-N}"
 
-  if [[ ! -t 0 || ! -t 1 ]]; then
+  if [[ "${RAGY_AUTO_YES:-0}" == "1" ]] || [[ ! -t 0 || ! -t 1 ]]; then
+    if [[ "${RAGY_AUTO_YES:-0}" == "1" ]]; then
+      [[ "$default" =~ ^[Yy]$ ]]
+      return $?
+    fi
     local reply
     if [[ "$default" =~ ^[Yy]$ ]]; then
       read -r -p "$(echo -e "${YELLOW}${prompt} [Y/n]: ${NC}")" reply || true

@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>remote-agy — Sync Control Center</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --card: rgba(20, 27, 41, 0.78);
+      --border: rgba(255, 255, 255, 0.08);
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --yellow: #eab308;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #13223a 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 24px;
+    }
+    .container { max-width: 1120px; margin: 0 auto; display: grid; gap: 18px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; padding: 16px 20px;
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      backdrop-filter: blur(12px);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-size: 1.2rem; font-weight: 700; }
+    .badge { font-size: 0.75rem; padding: 3px 9px; border-radius: 999px; background: rgba(56,189,248,0.15); color: var(--accent); border: 1px solid rgba(56,189,248,0.3); }
+    .pills { display: flex; flex-wrap: wrap; gap: 8px; }
+    .pill {
+      font-size: 0.8rem; padding: 5px 11px; border-radius: 999px;
+      background: rgba(255,255,255,0.04); border: 1px solid var(--border);
+      display: flex; align-items: center; gap: 6px;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
+    .dot.ok { background: var(--green); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 18px 20px; backdrop-filter: blur(12px);
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .card h2 { margin: 0; font-size: 1rem; font-weight: 600; color: #fff; display: flex; align-items: center; justify-content: space-between; }
+    .muted { color: var(--muted); font-size: 0.85rem; margin: 0; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    button {
+      cursor: pointer; border: 1px solid var(--border); border-radius: 9px;
+      padding: 9px 14px; font-size: 0.86rem; font-weight: 600; color: var(--text);
+      background: rgba(255,255,255,0.06); transition: 0.15s ease;
+    }
+    button:hover:not(:disabled) { background: rgba(255,255,255,0.12); transform: translateY(-1px); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary { background: rgba(56,189,248,0.2); border-color: rgba(56,189,248,0.45); color: #7dd3fc; }
+    button.success { background: rgba(34,197,94,0.2); border-color: rgba(34,197,94,0.45); color: #86efac; }
+    button.warn { background: rgba(234,179,8,0.18); border-color: rgba(234,179,8,0.45); color: #fde047; }
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    label { display: flex; flex-direction: column; gap: 4px; font-size: 0.78rem; color: var(--muted); }
+    input, select {
+      background: rgba(0,0,0,0.35); border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 10px; color: var(--text); font-size: 0.86rem; outline: none;
+    }
+    input:focus, select:focus { border-color: var(--accent); }
+    .proj-list {
+      max-height: 210px; overflow-y: auto; border: 1px solid var(--border);
+      border-radius: 10px; padding: 8px; background: rgba(0,0,0,0.25);
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px;
+    }
+    .proj-item {
+      display: flex; flex-direction: row; align-items: center; gap: 7px;
+      font-size: 0.83rem; color: var(--text); padding: 4px 6px; border-radius: 6px; cursor: pointer;
+    }
+    .proj-item:hover { background: rgba(255,255,255,0.05); }
+    .auth-banner {
+      display: none; padding: 10px 14px; border-radius: 10px;
+      background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.4);
+      font-size: 0.85rem; word-break: break-all;
+    }
+    .auth-banner a { color: #7dd3fc; font-weight: 600; }
+    .console {
+      background: #06090f; border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px; font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 0.8rem; line-height: 1.5; height: 260px; overflow-y: auto;
+      white-space: pre-wrap; color: #cbd5e1;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="topbar">
+      <div class="brand">
+        <span>remote-agy</span>
+        <span class="badge" id="verBadge">v0.5.0</span>
+      </div>
+      <div class="pills">
+        <div class="pill"><span class="dot" id="dotRclone"></span><span id="txtRclone">rclone</span></div>
+        <div class="pill"><span class="dot" id="dotGdrive"></span><span id="txtGdrive">Google Drive</span></div>
+        <div class="pill"><span class="dot" id="dotFreestyle"></span><span id="txtFreestyle">Freestyle</span></div>
+        <div class="pill"><span class="dot" id="dotConfig"></span><span id="txtConfig">Config</span></div>
+      </div>
+    </div>
+
+    <div class="auth-banner" id="authBanner">
+      Open this link in your browser to complete authentication:
+      <a id="authLink" href="#" target="_blank" rel="noopener"></a>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>1. Prerequisites & Accounts</h2>
+        <p class="muted">Install required tools and connect your Google Drive & Freestyle accounts with one click.</p>
+        <div class="btn-row">
+          <button id="btnInstallRclone" onclick="postAction('/api/install-rclone')">Install rclone</button>
+          <button class="primary" onclick="postAction('/api/rclone/connect', {name: 'gdrive'})">Connect Google Drive</button>
+          <button class="primary" onclick="postAction('/api/freestyle/login')">Login Freestyle</button>
+        </div>
+        <hr style="border:0;border-top:1px solid var(--border);width:100%;margin:4px 0;">
+        <h2>Sync & VM Actions</h2>
+        <div class="btn-row">
+          <button class="success" onclick="runCmd('push')">Push to Drive</button>
+          <button onclick="runCmd('push', ['--dry-run'])">Preview Push</button>
+          <button class="primary" onclick="runCmd('provision')">Provision VM</button>
+          <button class="warn" onclick="runCmd('pull')">Pull from Drive</button>
+          <button onclick="runCmd('pull', ['--dry-run'])">Preview Pull</button>
+          <button onclick="runCmd('status')">VM Status</button>
+          <button onclick="runCmd('backup-vm')">Backup VM Now</button>
+        </div>
+        <hr style="border:0;border-top:1px solid var(--border);width:100%;margin:4px 0;">
+        <h2>Pro Account Switcher (VM)</h2>
+        <div class="btn-row" style="align-items:center;">
+          <input id="acctName" placeholder="Account name (e.g. pro2)" style="flex:1;min-width:140px;" />
+          <button onclick="runCmd('account', ['list'])">List</button>
+          <button onclick="runAccount('save')">Save Current</button>
+          <button class="primary" onclick="runAccount('switch')">Switch</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>2. Settings & Projects</h2>
+        <div class="form-grid">
+          <label>rclone Remote <input id="f_RCLONE_REMOTE" /></label>
+          <label>Drive Backup Folder <input id="f_RCLONE_BACKUP_DIR" /></label>
+          <label>Auto-Backup Interval
+            <select id="f_BACKUP_INTERVAL_MIN">
+              <option value="30">30 minutes</option>
+              <option value="60">60 minutes</option>
+            </select>
+          </label>
+          <label>VM Slug <input id="f_VM_SLUG" /></label>
+          <label>VM Snapshot <input id="f_VM_SNAPSHOT" /></label>
+          <label>Sync Git & SSH Auth
+            <select id="f_SYNC_GIT_AUTH">
+              <option value="yes">Yes</option>
+              <option value="no">No</option>
+            </select>
+          </label>
+          <label>Local ~/.gemini <input id="f_LOCAL_GEMINI_DIR" /></label>
+          <label>Local Projects Dir <input id="f_LOCAL_PROJECTS_DIR" /></label>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
+          <span class="muted">Projects to Sync (<span id="projCount">0</span>)</span>
+          <div class="btn-row">
+            <button onclick="toggleAllProjects(true)" style="padding:4px 9px;font-size:0.75rem;">All</button>
+            <button onclick="toggleAllProjects(false)" style="padding:4px 9px;font-size:0.75rem;">None</button>
+          </div>
+        </div>
+        <div class="proj-list" id="projList"></div>
+        <button class="success" onclick="saveConfig()">Save Settings & Projects</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Live Output <button onclick="clearLog()" style="padding:4px 10px;font-size:0.75rem;">Clear</button></h2>
+      <div class="console" id="consoleBox">Ready.</div>
+    </div>
+  </div>
+
+  <script>
+    const consoleBox = document.getElementById('consoleBox');
+    let currentState = null;
+
+    function appendLog(text) {
+      if (consoleBox.textContent === 'Ready.') consoleBox.textContent = '';
+      consoleBox.textContent += text;
+      consoleBox.scrollTop = consoleBox.scrollHeight;
+    }
+
+    function clearLog() {
+      consoleBox.textContent = 'Ready.';
+      document.getElementById('authBanner').style.display = 'none';
+    }
+
+    function applyState(st) {
+      currentState = st;
+      document.getElementById('verBadge').textContent = 'v' + st.version;
+      document.getElementById('dotRclone').classList.toggle('ok', st.rclone.installed);
+      document.getElementById('txtRclone').textContent = st.rclone.installed ? 'rclone OK' : 'rclone missing';
+      document.getElementById('btnInstallRclone').disabled = st.rclone.installed;
+
+      const hasDrive = st.rclone.remotes.length > 0;
+      document.getElementById('dotGdrive').classList.toggle('ok', hasDrive);
+      document.getElementById('txtGdrive').textContent = hasDrive ? `Drive (${st.rclone.remotes[0]})` : 'Drive not connected';
+
+      document.getElementById('dotFreestyle').classList.toggle('ok', st.freestyle.loggedIn);
+      document.getElementById('txtFreestyle').textContent = st.freestyle.loggedIn ? 'Freestyle OK' : 'Freestyle logged out';
+
+      document.getElementById('dotConfig').classList.toggle('ok', st.envExists);
+      document.getElementById('txtConfig').textContent = st.envExists ? 'Config saved' : 'Not configured';
+
+      for (const k of ['RCLONE_REMOTE','RCLONE_BACKUP_DIR','BACKUP_INTERVAL_MIN','VM_SLUG','VM_SNAPSHOT','SYNC_GIT_AUTH','LOCAL_GEMINI_DIR','LOCAL_PROJECTS_DIR']) {
+        const el = document.getElementById('f_' + k);
+        if (el && st.env[k] !== undefined) el.value = st.env[k];
+      }
+
+      const list = document.getElementById('projList');
+      list.innerHTML = '';
+      const selSet = new Set(st.envExists ? st.projects.selected : st.projects.all);
+      for (const p of st.projects.all) {
+        const lbl = document.createElement('label');
+        lbl.className = 'proj-item';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.value = p;
+        cb.checked = selSet.has(p);
+        cb.onchange = updateProjCount;
+        lbl.appendChild(cb);
+        lbl.appendChild(document.createTextNode(p));
+        list.appendChild(lbl);
+      }
+      updateProjCount();
+    }
+
+    function updateProjCount() {
+      const checked = document.querySelectorAll('#projList input:checked').length;
+      document.getElementById('projCount').textContent = checked;
+    }
+
+    function toggleAllProjects(val) {
+      document.querySelectorAll('#projList input[type="checkbox"]').forEach(cb => cb.checked = val);
+      updateProjCount();
+    }
+
+    async function saveConfig() {
+      const env = {};
+      for (const k of ['RCLONE_REMOTE','RCLONE_BACKUP_DIR','BACKUP_INTERVAL_MIN','VM_SLUG','VM_SNAPSHOT','SYNC_GIT_AUTH','LOCAL_GEMINI_DIR','LOCAL_PROJECTS_DIR']) {
+        env[k] = document.getElementById('f_' + k).value;
+      }
+      const projects = Array.from(document.querySelectorAll('#projList input:checked')).map(cb => cb.value);
+      const res = await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ env, projects })
+      });
+      const data = await res.json();
+      if (data.ok) {
+        applyState(data.state);
+        appendLog('\n[+] Settings and ' + projects.length + ' project(s) saved.\n');
+      }
+    }
+
+    async function postAction(url, body = {}) {
+      document.getElementById('authBanner').style.display = 'none';
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      if (data.error) appendLog('\n[!] ' + data.error + '\n');
+    }
+
+    function runCmd(cmd, args = []) {
+      postAction('/api/run', { cmd, args });
+    }
+
+    function runAccount(action) {
+      const name = document.getElementById('acctName').value.trim();
+      if (!name) return alert('Please enter an account name.');
+      runCmd('account', [action, name]);
+    }
+
+    const es = new EventSource('/api/stream');
+    es.addEventListener('state', e => applyState(JSON.parse(e.data)));
+    es.addEventListener('job_start', e => {
+      const d = JSON.parse(e.data);
+      appendLog('\n=== Running: ' + d.name + ' ===\n');
+    });
+    es.addEventListener('log', e => appendLog(JSON.parse(e.data).text));
+    es.addEventListener('auth_url', e => {
+      const d = JSON.parse(e.data);
+      const link = document.getElementById('authLink');
+      link.href = d.url;
+      link.textContent = d.url;
+      document.getElementById('authBanner').style.display = 'block';
+    });
+    es.addEventListener('job_end', e => {
+      const d = JSON.parse(e.data);
+      appendLog('\n=== Finished (' + (d.code === 0 ? 'OK' : 'Exit ' + d.code) + ') ===\n');
+      applyState(d.state);
+    });
+  </script>
+</body>
+</html>
