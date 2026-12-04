@@ -257,6 +257,7 @@
           <div class="action-desc">Creates/updates Freestyle VM, restores backup, sets auto-backup cron & starts agy.</div>
           <div class="btn-row">
             <button class="primary" onclick="openProvisionModal()">☁ Create / Provision VM</button>
+            <button onclick="openVmAgyLogin()">🔑 Login agy on VM</button>
             <button onclick="runCmd('status')">Check Status</button>
             <button onclick="runCmd('backup-vm')">Backup VM Now</button>
           </div>
@@ -793,6 +794,13 @@
       const name = document.getElementById('acctName').value.trim();
       if (!name) return alert('Please enter an account name.');
       runCmd('account', [action, name]);
+    }
+
+    async function openVmAgyLogin() {
+      const res = await fetch('/api/vm/agy-login', { method: 'POST' });
+      const data = await res.json();
+      if (data.error) appendLog('\n[!] ' + data.error + '\n');
+      else appendLog('\n[*] Opened Konsole attached to VM agy session. Press Enter on Google OAuth, sign in, then Ctrl+B then D to detach.\n');
     }
 
     async function addNewAccount() {
