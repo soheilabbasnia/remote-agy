@@ -102,6 +102,20 @@
       font-size: 0.8rem; line-height: 1.5; height: 220px; overflow-y: auto;
       white-space: pre-wrap; color: #cbd5e1;
     }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.72);
+      backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center;
+      z-index: 50; padding: 20px;
+    }
+    .modal {
+      width: 100%; max-width: 680px; background: #101726; border: 1px solid var(--border);
+      border-radius: 16px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px;
+      box-shadow: 0 24px 60px rgba(0,0,0,0.6);
+    }
+    .rm-btn {
+      padding: 2px 8px; font-size: 0.75rem; border-radius: 6px;
+      background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.35); color: #fca5a5;
+    }
   </style>
 </head>
 <body>
@@ -270,6 +284,27 @@
     </div>
   </div>
 
+  <!-- INSTANT FOLDER BROWSER MODAL -->
+  <div class="modal-backdrop hidden" id="folderModal">
+    <div class="modal">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h2 style="margin:0;font-size:1.05rem;">Add / Remove Folders</h2>
+        <div class="btn-row">
+          <button onclick="browseSystemDialog()" style="padding:5px 10px;font-size:0.78rem;">OS Dialog</button>
+          <button class="primary" onclick="closeFolderModal()" style="padding:5px 12px;font-size:0.8rem;">Done ✓</button>
+        </div>
+      </div>
+      <div class="btn-row" id="modalShortcuts"></div>
+      <div class="btn-row" style="align-items:center;">
+        <button id="modalUpBtn" onclick="modalGoParent()" style="padding:7px 11px;">↑ Up</button>
+        <input id="modalPathInput" style="flex:1;font-family:ui-monospace,monospace;" onkeydown="if(event.key==='Enter')loadModalDir(this.value)" />
+        <button onclick="loadModalDir(document.getElementById('modalPathInput').value)">Go</button>
+        <button class="success" onclick="toggleFolderSelection(currentModalPath, true)">+ Add Current</button>
+      </div>
+      <div class="folder-list" id="modalDirList" style="max-height:300px;"></div>
+    </div>
+  </div>
+
   <script>
     const consoleBox = document.getElementById('consoleBox');
     const ENV_KEYS = ['RCLONE_REMOTE','RCLONE_BACKUP_DIR','BACKUP_INTERVAL_MIN','VM_SLUG','VM_SNAPSHOT','SYNC_GIT_AUTH','LOCAL_GEMINI_DIR','LOCAL_PROJECTS_DIR'];
@@ -401,11 +436,27 @@
           };
           left.appendChild(cb);
           left.appendChild(document.createTextNode(it.label));
+          row.appendChild(left);
+          const right = document.createElement('span');
+          right.style.cssText = 'display:flex;align-items:center;gap:8px;';
           const pathSpan = document.createElement('span');
           pathSpan.className = 'folder-path';
           pathSpan.textContent = it.fullPath;
-          row.appendChild(left);
-          row.appendChild(pathSpan);
+          right.appendChild(pathSpan);
+          if (it.value.startsWith('/')) {
+            const rm = document.createElement('button');
+            rm.className = 'rm-btn';
+            rm.textContent = '✕';
+            rm.title = 'Remove custom folder';
+            rm.onclick = (e) => {
+              e.preventDefault();
+              customFolders = customFolders.filter(p => p !== it.value);
+              selectedSet.delete(it.value);
+              renderFolderLists();
+            };
+            right.appendChild(rm);
+          }
+          row.appendChild(right);
           box.appendChild(row);
         }
       }
@@ -422,13 +473,113 @@
       renderFolderLists();
     }
 
-    async function browseCustomFolder() {
+    let currentModalPath = '';
+    let modalParentPath = null;
+
+    function browseCustomFolder() {
+      document.getElementById('folderModal').classList.remove('hidden');
+      loadModalDir(currentModalPath || currentState?.env?.LOCAL_PROJECTS_DIR || '');
+    }
+
+    function closeFolderModal() {
+      document.getElementById('folderModal').classList.add('hidden');
+    }
+
+    function modalGoParent() {
+      if (modalParentPath) loadModalDir(modalParentPath);
+    }
+
+    function toggleFolderSelection(fullPath, forceAdd = null) {
+      const base = (currentState?.env?.LOCAL_PROJECTS_DIR || '').replace(/\/+$/, '');
+      let val = fullPath;
+      if (base && fullPath.startsWith(base + '/') && !fullPath.slice(base.length + 1).includes('/')) {
+        val = fullPath.slice(base.length + 1);
+      }
+      const isSelected = selectedSet.has(val);
+      const shouldAdd = forceAdd !== null ? forceAdd : !isSelected;
+      if (shouldAdd) {
+        if (val.startsWith('/') && !customFolders.includes(val)) customFolders.push(val);
+        selectedSet.add(val);
+      } else {
+        customFolders = customFolders.filter(p => p !== val);
+        selectedSet.delete(val);
+      }
+      renderFolderLists();
+      if (currentModalPath) renderModalDirs(lastModalData);
+    }
+
+    let lastModalData = null;
+    async function loadModalDir(targetPath) {
+      const res = await fetch('/api/ls?path=' + encodeURIComponent(targetPath || ''));
+      const data = await res.json();
+      if (data.error) return alert(data.error);
+      lastModalData = data;
+      currentModalPath = data.path;
+      modalParentPath = data.parent;
+      document.getElementById('modalPathInput').value = data.path;
+      document.getElementById('modalUpBtn').disabled = !data.parent;
+
+      const sc = document.getElementById('modalShortcuts');
+      sc.innerHTML = '';
+      for (const s of data.shortcuts) {
+        const b = document.createElement('button');
+        b.style.cssText = 'padding:4px 10px;font-size:0.78rem;';
+        b.textContent = s.label;
+        b.onclick = () => loadModalDir(s.path);
+        sc.appendChild(b);
+      }
+      renderModalDirs(data);
+    }
+
+    function renderModalDirs(data) {
+      if (!data) return;
+      const box = document.getElementById('modalDirList');
+      box.innerHTML = '';
+      if (data.dirs.length === 0) {
+        box.innerHTML = '<div class="muted" style="padding:10px;">Empty folder.</div>';
+        return;
+      }
+      const base = (currentState?.env?.LOCAL_PROJECTS_DIR || '').replace(/\/+$/, '');
+      for (const d of data.dirs) {
+        const row = document.createElement('div');
+        row.className = 'folder-row';
+        const nameBtn = document.createElement('span');
+        nameBtn.className = 'folder-left';
+        nameBtn.style.flex = '1';
+        nameBtn.textContent = '📁 ' + d.name;
+        nameBtn.ondblclick = () => loadModalDir(d.path);
+
+        const val = (base && d.path.startsWith(base + '/') && !d.path.slice(base.length + 1).includes('/'))
+          ? d.path.slice(base.length + 1) : d.path;
+        const added = selectedSet.has(val);
+
+        const acts = document.createElement('span');
+        acts.className = 'btn-row';
+        const openBtn = document.createElement('button');
+        openBtn.style.cssText = 'padding:3px 9px;font-size:0.75rem;';
+        openBtn.textContent = 'Open →';
+        openBtn.onclick = () => loadModalDir(d.path);
+
+        const addBtn = document.createElement('button');
+        addBtn.className = added ? 'rm-btn' : 'success';
+        addBtn.style.cssText = 'padding:3px 10px;font-size:0.75rem;';
+        addBtn.textContent = added ? 'Remove ✕' : '+ Add';
+        addBtn.onclick = () => toggleFolderSelection(d.path);
+
+        acts.appendChild(openBtn);
+        acts.appendChild(addBtn);
+        row.appendChild(nameBtn);
+        row.appendChild(acts);
+        box.appendChild(row);
+      }
+    }
+
+    async function browseSystemDialog() {
       const res = await fetch('/api/browse-folder');
       const data = await res.json();
       if (data.path) {
-        if (!customFolders.includes(data.path)) customFolders.push(data.path);
-        selectedSet.add(data.path);
-        renderFolderLists();
+        toggleFolderSelection(data.path, true);
+        closeFolderModal();
       }
     }
 

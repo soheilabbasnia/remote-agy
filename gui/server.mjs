@@ -2,7 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { spawn, execSync } from 'node:child_process';
+import { spawn, execSync, exec } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -192,23 +192,43 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, getState());
   }
 
-  if (req.method === 'GET' && parsed.pathname === '/api/browse-folder') {
+  if (req.method === 'GET' && parsed.pathname === '/api/ls') {
+    const target = path.resolve(parsed.searchParams.get('path') || HOME);
     try {
-      const pyScript = [
-        'import gi',
-        'gi.require_version("Gtk", "3.0")',
-        'from gi.repository import Gtk',
-        'dlg = Gtk.FileChooserNative.new("Select Folder to Sync", None, Gtk.FileChooserAction.SELECT_FOLDER, "Select", "Cancel")',
-        'resp = dlg.run()',
-        'print(dlg.get_filename() or "" if resp == Gtk.ResponseType.ACCEPT else "")',
-        'dlg.destroy()'
-      ].join('; ');
-      const cmd = `if command -v kdialog >/dev/null 2>&1; then kdialog --getexistingdirectory "$HOME" 2>/dev/null || true; else GTK_USE_PORTAL=1 python3 -c '${pyScript}' 2>/dev/null || true; fi`;
-      const picked = execSync(cmd, { encoding: 'utf8', shell: '/bin/bash' }).trim();
-      return sendJson(res, 200, { path: picked || null });
-    } catch {
-      return sendJson(res, 200, { path: null });
+      const entries = fs.readdirSync(target, { withFileTypes: true });
+      const dirs = entries
+        .filter(d => d.isDirectory() && !d.name.startsWith('.'))
+        .map(d => ({ name: d.name, path: path.join(target, d.name) }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      const parent = path.dirname(target);
+      const shortcuts = [
+        { label: 'Home', path: HOME },
+        { label: 'Projects', path: path.join(HOME, 'Projects') },
+        ...(fs.existsSync('/mnt') ? [{ label: '/mnt', path: '/mnt' }] : []),
+        { label: '/', path: '/' },
+      ];
+      return sendJson(res, 200, { path: target, parent: parent !== target ? parent : null, dirs, shortcuts });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
     }
+  }
+
+  if (req.method === 'GET' && parsed.pathname === '/api/browse-folder') {
+    const pyScript = [
+      'import gi',
+      'gi.require_version("Gtk", "3.0")',
+      'from gi.repository import Gtk',
+      'dlg = Gtk.FileChooserNative.new("Select Folder to Sync", None, Gtk.FileChooserAction.SELECT_FOLDER, "Select", "Cancel")',
+      'resp = dlg.run()',
+      'print(dlg.get_filename() or "" if resp == Gtk.ResponseType.ACCEPT else "")',
+      'dlg.destroy()'
+    ].join('; ');
+    const cmd = `if command -v kdialog >/dev/null 2>&1; then kdialog --getexistingdirectory "$HOME" 2>/dev/null || true; else GTK_USE_PORTAL=1 python3 -c '${pyScript}' 2>/dev/null || true; fi`;
+    exec(cmd, { encoding: 'utf8', shell: '/bin/bash' }, (_err, stdout) => {
+      const picked = (stdout || '').trim();
+      sendJson(res, 200, { path: picked || null });
+    });
+    return;
   }
 
   if (req.method === 'GET' && parsed.pathname === '/api/stream') {
