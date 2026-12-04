@@ -67,7 +67,7 @@ cmd_account() {
   local name="${2:-}"
   if [[ "$action" == "add" ]]; then
     [[ -z "$name" ]] && die "Usage: ragy account add <profile-name>"
-    run_freestyle vm ssh "$VM_SLUG" --real-ssh -- bash -lc "\$HOME/agy-sync-vm/agy-account.sh add '${name}'"
+    run_freestyle vm ssh "$VM_SLUG" --exec "\$HOME/agy-sync-vm/agy-account.sh add '${name}'"
   else
     run_freestyle vm exec "$VM_SLUG" -- bash -lc "\$HOME/agy-sync-vm/agy-account.sh '${action}' '${name}'"
   fi
