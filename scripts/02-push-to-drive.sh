@@ -24,47 +24,61 @@ for arg in "$@"; do
 done
 
 DEST_BASE="$(rclone_base_dest)"
-RCLONE_COMMON=(--exclude-from "$EXCLUDES_FILE" --transfers 8 --checkers 16 --fast-list --stats-one-line -v "${UPDATE_FLAG[@]}")
+read -ra RCLONE_PROG <<< "$(rclone_progress_flags)"
+RCLONE_COMMON=(--exclude-from "$EXCLUDES_FILE" --transfers 8 --checkers 16 --fast-list "${RCLONE_PROG[@]}" "${UPDATE_FLAG[@]}")
 
-header "1. Syncing Antigravity State (~/.gemini) -> Drive"
+print_banner
+step_bar 1 4 "Syncing Antigravity State (~/.gemini) -> Drive"
 if [[ -d "$LOCAL_GEMINI_DIR" ]]; then
   rclone sync "$LOCAL_GEMINI_DIR" "${DEST_BASE}/gemini" "${RCLONE_COMMON[@]}" "${DRY_RUN_FLAG[@]}"
-  success "Synced ~/.gemini"
+  checklist ok "~/.gemini" "Synced to Drive"
 else
-  warn "Local Gemini directory not found: ${LOCAL_GEMINI_DIR} (skipping)"
+  checklist skip "~/.gemini" "Directory not found: ${LOCAL_GEMINI_DIR}"
 fi
 
-header "2. Syncing Selected Projects -> Drive"
+step_bar 2 4 "Syncing Selected Projects -> Drive"
+SYNCED_PROJS=0
 if [[ -s "$PROJECTS_LIST_FILE" ]]; then
-  while IFS= read -r proj; do
-    [[ -z "$proj" ]] && continue
+  mapfile -t PROJ_LIST < <(grep -v '^[[:space:]]*$' "$PROJECTS_LIST_FILE" || true)
+  TOTAL_PROJS=${#PROJ_LIST[@]}
+  idx=0
+  for proj in "${PROJ_LIST[@]}"; do
+    idx=$((idx + 1))
     SRC_PROJ="${LOCAL_PROJECTS_DIR}/${proj}"
     if [[ -d "$SRC_PROJ" ]]; then
-      info "Syncing project: ${proj}"
+      info "[${idx}/${TOTAL_PROJS}] Syncing project: ${proj}"
       rclone sync "$SRC_PROJ" "${DEST_BASE}/projects/${proj}" "${RCLONE_COMMON[@]}" "${DRY_RUN_FLAG[@]}"
+      checklist ok "$proj" "Synced"
+      SYNCED_PROJS=$((SYNCED_PROJS + 1))
     else
-      warn "Project folder not found locally, skipping: ${SRC_PROJ}"
+      checklist skip "$proj" "Not found locally: ${SRC_PROJ}"
     fi
-  done < "$PROJECTS_LIST_FILE"
-  success "Projects synced to Drive."
+  done
 else
   info "No projects selected in ${PROJECTS_LIST_FILE}."
 fi
 
+step_bar 3 4 "Syncing Git Config & SSH Keys -> Drive"
 if [[ "${SYNC_GIT_AUTH}" == "yes" ]]; then
-  header "3. Syncing Git Config & SSH Keys -> Drive"
   if [[ -f "${HOME}/.gitconfig" ]]; then
     rclone copyto "${HOME}/.gitconfig" "${DEST_BASE}/git-auth/.gitconfig" "${DRY_RUN_FLAG[@]}"
+    checklist ok "~/.gitconfig" "Uploaded"
   fi
   if [[ -d "${HOME}/.ssh" ]]; then
-    rclone sync "${HOME}/.ssh" "${DEST_BASE}/git-auth/.ssh" --transfers 4 "${DRY_RUN_FLAG[@]}"
+    rclone sync "${HOME}/.ssh" "${DEST_BASE}/git-auth/.ssh" --transfers 4 "${RCLONE_PROG[@]}" "${DRY_RUN_FLAG[@]}"
+    checklist ok "~/.ssh" "Synced"
   fi
-  success "Git auth synced."
+else
+  checklist skip "Git auth" "Disabled in .env"
 fi
 
-header "4. Uploading Sync Metadata"
+step_bar 4 4 "Uploading Sync Metadata"
 rclone copyto "$EXCLUDES_FILE" "${DEST_BASE}/meta/excludes.txt" "${DRY_RUN_FLAG[@]}"
 rclone copyto "$PROJECTS_LIST_FILE" "${DEST_BASE}/meta/sync-projects.txt" "${DRY_RUN_FLAG[@]}"
 rclone sync "${ROOT_DIR}/scripts/vm" "${DEST_BASE}/meta/vm-scripts" "${DRY_RUN_FLAG[@]}"
+checklist ok "Metadata & VM scripts" "Uploaded"
 
-success "Push to Google Drive complete! Next step: run 'ragy provision'."
+print_panel "Push to Google Drive Complete" \
+  "Destination|${DEST_BASE}" \
+  "Projects Synced|${SYNCED_PROJS}" \
+  "Next Step|ragy provision"

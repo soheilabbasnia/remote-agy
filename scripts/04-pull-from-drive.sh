@@ -9,7 +9,8 @@ ensure_rclone
 
 SRC_BASE="$(rclone_base_dest)"
 MIRROR_ROOT="${HOME}/.cache/remote-agy/drive-mirror"
-RCLONE_COMMON=(--exclude-from "$EXCLUDES_FILE" --transfers 8 --checkers 16 --fast-list --stats-one-line)
+read -ra RCLONE_PROG <<< "$(rclone_progress_flags)"
+RCLONE_COMMON=(--exclude-from "$EXCLUDES_FILE" --transfers 8 --checkers 16 --fast-list "${RCLONE_PROG[@]}")
 
 DRY_ONLY=false
 EXACT_MIRROR=false
@@ -107,39 +108,48 @@ sync_git_project() {
   success "Updated ${proj} (only changed parts applied)."
 }
 
-header "Pulling from Google Drive -> Laptop"
+print_banner
 $DRY_ONLY && warn "Running in DRY-RUN mode (no local files will be modified)."
 
-# 1. Sync ~/.gemini (non-git state: update newer files unless --exact)
+step_bar 1 2 "Syncing Antigravity State (~/.gemini) <- Drive"
 info "Checking ~/.gemini..."
 if $DRY_ONLY; then
-  rclone copy --update "${SRC_BASE}/gemini" "$LOCAL_GEMINI_DIR" "${RCLONE_COMMON[@]}" --dry-run -v || true
+  rclone copy --update "${SRC_BASE}/gemini" "$LOCAL_GEMINI_DIR" "${RCLONE_COMMON[@]}" --dry-run || true
 else
   mkdir -p "$LOCAL_GEMINI_DIR"
   if $EXACT_MIRROR; then
-    rclone sync "${SRC_BASE}/gemini" "$LOCAL_GEMINI_DIR" "${RCLONE_COMMON[@]}" -v
+    rclone sync "${SRC_BASE}/gemini" "$LOCAL_GEMINI_DIR" "${RCLONE_COMMON[@]}"
   else
-    rclone copy --update "${SRC_BASE}/gemini" "$LOCAL_GEMINI_DIR" "${RCLONE_COMMON[@]}" -v
+    rclone copy --update "${SRC_BASE}/gemini" "$LOCAL_GEMINI_DIR" "${RCLONE_COMMON[@]}"
   fi
-  success "Updated ~/.gemini (newer/changed files only)."
+  checklist ok "~/.gemini" "Updated (newer/changed files only)"
 fi
 
-# 2. Sync Projects (Git-aware if .git exists on Drive, otherwise rclone copy --update)
+step_bar 2 2 "Syncing Projects <- Drive (Git-aware)"
 mapfile -t REMOTE_PROJECTS < <(rclone lsf --dirs-only "${SRC_BASE}/projects" 2>/dev/null | sed 's:/$::' || true)
+TOTAL_PROJS=${#REMOTE_PROJECTS[@]}
+idx=0
 for proj in "${REMOTE_PROJECTS[@]}"; do
   [[ -z "$proj" ]] && continue
+  idx=$((idx + 1))
+  info "[${idx}/${TOTAL_PROJS}] Checking project: ${proj}"
   if rclone lsf "${SRC_BASE}/projects/${proj}/.git" >/dev/null 2>&1; then
     sync_git_project "$proj"
   else
     info "Non-Git project '${proj}': checking newer/changed files..."
     if $DRY_ONLY; then
-      rclone copy --update "${SRC_BASE}/projects/${proj}" "${LOCAL_PROJECTS_DIR}/${proj}" "${RCLONE_COMMON[@]}" --dry-run -v || true
+      rclone copy --update "${SRC_BASE}/projects/${proj}" "${LOCAL_PROJECTS_DIR}/${proj}" "${RCLONE_COMMON[@]}" --dry-run || true
     elif confirm "Update non-Git project '${proj}' (newer files only)?" "Y"; then
       mkdir -p "${LOCAL_PROJECTS_DIR}/${proj}"
-      rclone copy --update "${SRC_BASE}/projects/${proj}" "${LOCAL_PROJECTS_DIR}/${proj}" "${RCLONE_COMMON[@]}" -v
-      success "Updated ${proj}"
+      rclone copy --update "${SRC_BASE}/projects/${proj}" "${LOCAL_PROJECTS_DIR}/${proj}" "${RCLONE_COMMON[@]}"
+      checklist ok "$proj" "Updated"
+    else
+      checklist skip "$proj" "Skipped by user"
     fi
   fi
 done
 
-success "Pull check complete!"
+print_panel "Pull from Google Drive Complete" \
+  "Source|${SRC_BASE}" \
+  "Projects Checked|${TOTAL_PROJS}" \
+  "Mode|$($DRY_ONLY && echo "DRY-RUN" || echo "LIVE")"

@@ -21,17 +21,17 @@ push_file_to_vm() {
   run_freestyle vm exec "$VM_SLUG" -- bash -c "mkdir -p \"\$(dirname \"${remote_path}\")\" && echo '${b64}' | base64 -d > \"${remote_path}\" && chmod '${mode}' \"${remote_path}\""
 }
 
-header "1. Checking / Creating Freestyle VM (${VM_SLUG})"
+print_banner
+step_bar 1 8 "Checking / Creating Freestyle VM (${VM_SLUG})"
 VM_LIST_OUT="$(run_freestyle vm list 2>&1 || true)"
 if echo "$VM_LIST_OUT" | grep -qw "$VM_SLUG"; then
-  info "VM '${VM_SLUG}' already exists."
+  checklist ok "VM '${VM_SLUG}'" "Already exists"
 else
-  info "Creating VM '${VM_SLUG}' from snapshot '${VM_SNAPSHOT}'..."
-  run_freestyle vm create --snapshot-id "$VM_SNAPSHOT" --slug "$VM_SLUG" --no-ssh
-  success "VM '${VM_SLUG}' created."
+  spin "Creating VM '${VM_SLUG}' from snapshot '${VM_SNAPSHOT}'" -- \
+    run_freestyle vm create --snapshot-id "$VM_SNAPSHOT" --slug "$VM_SLUG" --no-ssh
 fi
 
-header "2. Installing Dependencies on VM (git, tmux, rclone, gh, agy)"
+step_bar 2 8 "Installing Dependencies on VM (git, tmux, rclone, gh, agy)"
 run_freestyle vm exec "$VM_SLUG" -- bash -lc '
   set -e
   export DEBIAN_FRONTEND=noninteractive
@@ -54,7 +54,7 @@ run_freestyle vm exec "$VM_SLUG" -- bash -lc '
 '
 success "VM dependencies installed."
 
-header "3. Transferring rclone.conf & Sync Scripts to VM"
+step_bar 3 8 "Transferring rclone.conf & Sync Scripts to VM"
 RCLONE_CONF_PATH="$(rclone config file | tail -n 1 | xargs)"
 if [[ ! -f "$RCLONE_CONF_PATH" ]]; then
   die "rclone.conf not found at ${RCLONE_CONF_PATH}. Run 'ragy init' first."
@@ -75,11 +75,11 @@ push_file_to_vm "$TMP_VM_ENV" "\$HOME/.agy-sync.env" 600
 rm -f "$TMP_VM_ENV"
 success "Configs & scripts uploaded to VM."
 
-header "4. Restoring Data from Google Drive -> VM"
+step_bar 4 8 "Restoring Data from Google Drive -> VM"
 run_freestyle vm exec "$VM_SLUG" -- bash -lc '"$HOME/agy-sync-vm/restore-from-drive.sh"'
 success "Data restored on VM."
 
-header "5. Creating Home Path Symlink (Compatibility)"
+step_bar 5 8 "Creating Home Path Symlink (Compatibility)"
 run_freestyle vm exec "$VM_SLUG" -- bash -lc "
   if [ \"\$HOME\" != \"${ORIGINAL_HOME}\" ] && [ ! -e \"${ORIGINAL_HOME}\" ]; then
     sudo mkdir -p \"\$(dirname '${ORIGINAL_HOME}')\"
@@ -90,7 +90,7 @@ run_freestyle vm exec "$VM_SLUG" -- bash -lc "
   fi
 "
 
-header "6. Git Authentication Check on VM"
+step_bar 6 8 "Git Authentication Check on VM"
 HAS_SSH_KEY="$(run_freestyle vm exec "$VM_SLUG" -- bash -c 'ls "$HOME"/.ssh/id_* 2>/dev/null | head -n 1 || true')"
 if [[ -n "$HAS_SSH_KEY" ]]; then
   success "SSH key detected on VM (${HAS_SSH_KEY}). Private Git repos via SSH are ready."
@@ -123,7 +123,7 @@ else
   esac
 fi
 
-header "7. Configuring Automated Cron Backup (every ${BACKUP_INTERVAL_MIN}m)"
+step_bar 7 8 "Configuring Automated Cron Backup (every ${BACKUP_INTERVAL_MIN}m)"
 if [[ "$BACKUP_INTERVAL_MIN" == "60" ]]; then
   CRON_EXPR="0 * * * *"
 else
@@ -135,7 +135,7 @@ run_freestyle vm exec "$VM_SLUG" -- bash -lc "
 "
 success "Cron job installed (${CRON_EXPR})."
 
-header "8. Starting Antigravity Remote Control in tmux"
+step_bar 8 8 "Starting Antigravity Remote Control in tmux"
 run_freestyle vm exec "$VM_SLUG" -- bash -lc '
   export PATH="$HOME/.local/bin:$PATH"
   if tmux has-session -t agy 2>/dev/null; then
@@ -146,8 +146,9 @@ run_freestyle vm exec "$VM_SLUG" -- bash -lc '
   fi
 '
 
-echo ""
-success "VM provisioning complete!"
-echo -e "  ${BOLD}Note:${NC} If this is your first time running 'agy' on this VM and OAuth is needed,"
-echo -e "        connect via '${CYAN}ragy ssh${NC}' and run '${CYAN}agy${NC}' once, or attach with '${CYAN}tmux attach -t agy${NC}'."
-echo -e "  ${BOLD}Web UI:${NC} Open https://antigravity.google to connect to your remote session."
+print_panel "VM Provisioning Complete" \
+  "VM Slug|${VM_SLUG}" \
+  "Backup Cron|Every ${BACKUP_INTERVAL_MIN}m" \
+  "tmux Session|agy (running)" \
+  "Web UI|https://antigravity.google"
+hint "If first-time OAuth is needed: run 'ragy ssh' and 'agy' once, or 'tmux attach -t agy'."

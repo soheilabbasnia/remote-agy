@@ -8,9 +8,8 @@ source "${ROOT_DIR}/lib/common.sh"
 VERSION="$(cat "${ROOT_DIR}/VERSION" 2>/dev/null || echo "0.0.0-dev")"
 
 usage() {
-  echo -e "${BOLD}remote-agy (ragy) v${VERSION}${NC} — Sync Antigravity & Projects across Laptop <-> Google Drive <-> Freestyle VM
-
-${BOLD}Usage:${NC}
+  print_banner
+  echo -e "${BOLD}Usage:${NC}
   ragy <command> [options]        (or: remote-agy <command> [options])
 
 ${BOLD}Commands:${NC}

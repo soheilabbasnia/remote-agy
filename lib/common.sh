@@ -7,6 +7,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${ROOT_DIR}/.env"
 PROJECTS_LIST_FILE="${ROOT_DIR}/.sync-projects.txt"
 EXCLUDES_FILE="${ROOT_DIR}/excludes.txt"
+VERSION="$(cat "${ROOT_DIR}/VERSION" 2>/dev/null || echo "0.0.0-dev")"
 
 # Colors
 RED='\033[0;31m'
@@ -14,15 +15,134 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 CYAN='\033[0;36m'
+DIM='\033[2m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-info()    { echo -e "${BLUE}[INFO]${NC} $*"; }
-success() { echo -e "${GREEN}[OK]${NC} $*"; }
-warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
-error()   { echo -e "${RED}[ERR]${NC} $*" >&2; }
-header()  { echo -e "\n${BOLD}${CYAN}=== $* ===${NC}"; }
+info()    { echo -e "  ${CYAN}[*]${NC} $*"; }
+hint()    { echo -e "  ${DIM}[i] $*${NC}"; }
+success() { echo -e "  ${GREEN}${BOLD}[+]${NC} $*"; }
+warn()    { echo -e "  ${YELLOW}[!]${NC} $*"; }
+error()   { echo -e "  ${RED}[x]${NC} $*" >&2; }
+header()  { echo -e "\n  ${BOLD}${CYAN}── $* ──────────────────────────────────────────${NC}"; }
 die()     { error "$*"; exit 1; }
+
+print_banner() {
+  local title="remote-agy (ragy)"
+  local ver="v${VERSION}"
+  local width=58
+  local pad=$(( width - ${#title} - ${#ver} - 4 ))
+  (( pad < 1 )) && pad=1
+  local spaces
+  spaces="$(printf '%*s' "$pad" '')"
+  echo ""
+  echo -e "  ${GREEN}${BOLD}╔$(printf '═%.0s' $(seq 1 $((width - 2))))╗${NC}"
+  echo -e "  ${GREEN}${BOLD}║${NC} ${BOLD}${title}${NC}${spaces}${GREEN}${BOLD}${ver}${NC} ${GREEN}${BOLD}║${NC}"
+  echo -e "  ${GREEN}${BOLD}║${NC} ${CYAN}Sync Laptop <-> Google Drive <-> Freestyle VM${NC}$(printf '%*s' $((width - 49)) '') ${GREEN}${BOLD}║${NC}"
+  echo -e "  ${GREEN}${BOLD}╚$(printf '═%.0s' $(seq 1 $((width - 2))))╝${NC}"
+  echo ""
+}
+
+# Usage: print_panel "Title" "Label1|Value1" "Label2|Value2" ...
+print_panel() {
+  local title="$1"
+  shift
+  local width=58
+  local inner=$((width - 2))
+  echo ""
+  echo -e "  ${GREEN}${BOLD}╔$(printf '═%.0s' $(seq 1 $inner))╗${NC}"
+  local tpad=$(( inner - ${#title} - 2 ))
+  (( tpad < 0 )) && tpad=0
+  echo -e "  ${GREEN}${BOLD}║${NC} ${BOLD}${title}${NC}$(printf '%*s' "$tpad" '') ${GREEN}${BOLD}║${NC}"
+  echo -e "  ${GREEN}${BOLD}╟$(printf '─%.0s' $(seq 1 $inner))╢${NC}"
+  local row label val pad
+  for row in "$@"; do
+    label="${row%%|*}:"
+    val="${row#*|}"
+    pad=$(( inner - ${#label} - ${#val} - 2 ))
+    (( pad < 1 )) && pad=1
+    echo -e "  ${GREEN}${BOLD}║${NC} ${label}$(printf '%*s' "$pad" '')${CYAN}${val}${NC} ${GREEN}${BOLD}║${NC}"
+  done
+  echo -e "  ${GREEN}${BOLD}╚$(printf '═%.0s' $(seq 1 $inner))╝${NC}"
+  echo ""
+}
+
+# Usage: step_bar <current> <total> <title>
+step_bar() {
+  local cur="$1"
+  local total="$2"
+  local title="$3"
+  local pct=$(( cur * 100 / total ))
+  local bar_w=12
+  local filled=$(( cur * bar_w / total ))
+  local empty=$(( bar_w - filled ))
+  local fstr="" estr=""
+  (( filled > 0 )) && fstr="$(printf '█%.0s' $(seq 1 $filled))"
+  (( empty > 0 )) && estr="$(printf '░%.0s' $(seq 1 $empty))"
+  echo -e "\n  ${GREEN}[${fstr}${DIM}${estr}${NC}${GREEN}]${NC} ${BOLD}Step ${cur}/${total}${NC} ${DIM}(${pct}%)${NC} ${CYAN}— ${title}${NC}"
+  echo -e "  ${DIM}────────────────────────────────────────────────────────${NC}"
+}
+
+# Usage: checklist <ok|fail|skip> <name> [detail]
+checklist() {
+  local status="$1"
+  local name="$2"
+  local detail="${3:-}"
+  local marker
+  case "$status" in
+    ok)   marker="${GREEN}✓${NC}" ;;
+    fail) marker="${RED}✗${NC}" ;;
+    *)    marker="${DIM}•${NC}" ;;
+  esac
+  if [[ -n "$detail" ]]; then
+    echo -e "  ${marker} ${name} ${DIM}— ${detail}${NC}"
+  else
+    echo -e "  ${marker} ${name}"
+  fi
+}
+
+# Usage: spin "Message" -- cmd arg1 arg2...
+spin() {
+  local msg="$1"
+  shift
+  [[ "${1:-}" == "--" ]] && shift
+  if [[ ! -t 1 ]]; then
+    info "${msg}..."
+    "$@"
+    return $?
+  fi
+  local logfile
+  logfile="$(mktemp)"
+  "$@" >"$logfile" 2>&1 &
+  local pid=$!
+  local frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+  local i=0
+  local rc=0
+  while kill -0 "$pid" 2>/dev/null; do
+    local ch="${frames:$((i % ${#frames})):1}"
+    printf "\r  ${CYAN}%s${NC} %s" "$ch" "$msg"
+    i=$((i + 1))
+    sleep 0.12
+  done
+  wait "$pid" || rc=$?
+  printf "\r\033[K"
+  if [[ $rc -eq 0 ]]; then
+    success "$msg"
+  else
+    error "$msg (failed)"
+    tail -n 15 "$logfile" >&2 || true
+  fi
+  rm -f "$logfile"
+  return $rc
+}
+
+rclone_progress_flags() {
+  if [[ -t 1 ]]; then
+    echo "--progress --stats 1s"
+  else
+    echo "--stats-one-line -v"
+  fi
+}
 
 confirm() {
   local prompt="${1:-Proceed?}"

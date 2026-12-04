@@ -4,7 +4,8 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/common.sh"
 
-header "Step 1: Checking Dependencies & Installing CLI Shortcuts"
+print_banner
+step_bar 1 5 "Checking Dependencies & CLI Shortcuts"
 ensure_rclone
 ensure_freestyle
 mkdir -p "${HOME}/.local/bin"
@@ -12,7 +13,7 @@ ln -sfn "${ROOT_DIR}/ragy" "${HOME}/.local/bin/ragy"
 ln -sfn "${ROOT_DIR}/ragy" "${HOME}/.local/bin/remote-agy"
 success "Dependencies look good. Installed 'ragy' and 'remote-agy' in ~/.local/bin."
 
-header "Step 2: Google Drive (rclone) Configuration"
+step_bar 2 5 "Google Drive (rclone) Configuration"
 EXISTING_REMOTES="$(rclone listremotes 2>/dev/null | sed 's/:$//' || true)"
 if [[ -n "$EXISTING_REMOTES" ]]; then
   info "Detected existing rclone remotes:"
@@ -31,7 +32,7 @@ fi
 DEFAULT_REMOTE="$(echo "$EXISTING_REMOTES" | head -n 1)"
 DEFAULT_REMOTE="${DEFAULT_REMOTE:-gdrive}"
 
-header "Step 3: Project & VM Settings (.env)"
+step_bar 3 5 "Project & VM Settings (.env)"
 read -r -p "rclone remote name [${DEFAULT_REMOTE}]: " RCLONE_REMOTE
 RCLONE_REMOTE="${RCLONE_REMOTE:-$DEFAULT_REMOTE}"
 
@@ -85,7 +86,7 @@ EOF
 chmod 600 "$ENV_FILE"
 success "Saved configuration to ${ENV_FILE}"
 
-header "Step 4: Select Projects to Sync"
+step_bar 4 5 "Select Projects to Sync"
 if [[ ! -d "$LOCAL_PROJECTS_DIR" ]]; then
   warn "Directory ${LOCAL_PROJECTS_DIR} does not exist yet. Creating empty selection."
   : > "$PROJECTS_LIST_FILE"
@@ -123,11 +124,16 @@ else
   fi
 fi
 
-header "Step 5: Freestyle Authentication Check"
+step_bar 5 5 "Freestyle Authentication Check"
 if [[ -z "$FREESTYLE_API_KEY" ]]; then
   if confirm "Run 'freestyle login' now (if not already logged in)?" "N"; then
     run_freestyle_raw login
   fi
 fi
 
-success "Initialization complete! Next step: run 'ragy push' (or './ragy push') to upload to Google Drive."
+PROJ_COUNT="$(wc -l < "$PROJECTS_LIST_FILE" 2>/dev/null || echo 0)"
+print_panel "Initialization Complete" \
+  "Remote|${RCLONE_REMOTE}:${RCLONE_BACKUP_DIR}" \
+  "VM Slug|${VM_SLUG}" \
+  "Projects|${PROJ_COUNT} selected" \
+  "Next Step|ragy push"
