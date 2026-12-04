@@ -33,14 +33,22 @@ DEFAULT_REMOTE="$(echo "$EXISTING_REMOTES" | head -n 1)"
 DEFAULT_REMOTE="${DEFAULT_REMOTE:-gdrive}"
 
 step_bar 3 5 "Project & VM Settings (.env)"
-read -r -p "rclone remote name [${DEFAULT_REMOTE}]: " RCLONE_REMOTE
-RCLONE_REMOTE="${RCLONE_REMOTE:-$DEFAULT_REMOTE}"
+mapfile -t REMOTE_ARRAY < <(echo "$EXISTING_REMOTES" | grep -v '^[[:space:]]*$' || true)
+if [[ ${#REMOTE_ARRAY[@]} -gt 1 ]]; then
+  tui_select RCLONE_REMOTE "Select rclone remote:" 0 "${REMOTE_ARRAY[@]}"
+elif [[ ${#REMOTE_ARRAY[@]} -eq 1 ]]; then
+  RCLONE_REMOTE="${REMOTE_ARRAY[0]}"
+  info "Using rclone remote: ${RCLONE_REMOTE}"
+else
+  read -r -p "rclone remote name [${DEFAULT_REMOTE}]: " RCLONE_REMOTE
+  RCLONE_REMOTE="${RCLONE_REMOTE:-$DEFAULT_REMOTE}"
+fi
 
 read -r -p "Google Drive backup folder [freestyle-agy-backup]: " RCLONE_BACKUP_DIR
 RCLONE_BACKUP_DIR="${RCLONE_BACKUP_DIR:-freestyle-agy-backup}"
 
-read -r -p "Auto-backup interval in minutes (30 or 60) [30]: " BACKUP_INTERVAL_MIN
-BACKUP_INTERVAL_MIN="${BACKUP_INTERVAL_MIN:-30}"
+tui_select BACKUP_INTERVAL_CHOICE "Auto-backup interval:" 0 "30 minutes (recommended)" "60 minutes"
+BACKUP_INTERVAL_MIN="${BACKUP_INTERVAL_CHOICE%% *}"
 
 read -r -p "Local Antigravity directory [${HOME}/.gemini]: " LOCAL_GEMINI_DIR
 LOCAL_GEMINI_DIR="${LOCAL_GEMINI_DIR:-$HOME/.gemini}"
@@ -96,31 +104,12 @@ else
     warn "No project folders found in ${LOCAL_PROJECTS_DIR}."
     : > "$PROJECTS_LIST_FILE"
   else
-    echo "Available project folders in ${LOCAL_PROJECTS_DIR}:"
-    for i in "${!ALL_ITEMS[@]}"; do
-      printf "  %2d) %s\n" "$((i + 1))" "${ALL_ITEMS[$i]}"
-    done
-    echo ""
-    echo "Enter 'all' to sync all folders, OR space-separated numbers (e.g. '1 3 5'),"
-    echo "OR 'none' to sync only ~/.gemini without projects."
-    read -r -p "Selection [all]: " SELECTION
-    SELECTION="${SELECTION:-all}"
-
+    tui_multiselect SELECTED_PROJECTS "Select project folders to sync from ${LOCAL_PROJECTS_DIR}:" "${ALL_ITEMS[@]}"
     : > "$PROJECTS_LIST_FILE"
-    if [[ "$SELECTION" == "all" ]]; then
-      printf "%s\n" "${ALL_ITEMS[@]}" > "$PROJECTS_LIST_FILE"
-    elif [[ "$SELECTION" == "none" ]]; then
-      : > "$PROJECTS_LIST_FILE"
-    else
-      for idx in $SELECTION; do
-        if [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= ${#ALL_ITEMS[@]} )); then
-          echo "${ALL_ITEMS[$((idx - 1))]}" >> "$PROJECTS_LIST_FILE"
-        else
-          warn "Ignoring invalid selection: $idx"
-        fi
-      done
+    if [[ ${#SELECTED_PROJECTS[@]} -gt 0 ]]; then
+      printf "%s\n" "${SELECTED_PROJECTS[@]}" > "$PROJECTS_LIST_FILE"
     fi
-    success "Selected $(wc -l < "$PROJECTS_LIST_FILE") project(s) in ${PROJECTS_LIST_FILE}"
+    success "Selected ${#SELECTED_PROJECTS[@]} project(s) in ${PROJECTS_LIST_FILE}"
   fi
 fi
 

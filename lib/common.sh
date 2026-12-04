@@ -147,15 +147,200 @@ rclone_progress_flags() {
 confirm() {
   local prompt="${1:-Proceed?}"
   local default="${2:-N}"
-  local reply
-  if [[ "$default" =~ ^[Yy]$ ]]; then
-    read -r -p "$(echo -e "${YELLOW}${prompt} [Y/n]: ${NC}")" reply
-    reply="${reply:-Y}"
-  else
-    read -r -p "$(echo -e "${YELLOW}${prompt} [y/N]: ${NC}")" reply
-    reply="${reply:-N}"
+
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    local reply
+    if [[ "$default" =~ ^[Yy]$ ]]; then
+      read -r -p "$(echo -e "${YELLOW}${prompt} [Y/n]: ${NC}")" reply || true
+      reply="${reply:-Y}"
+    else
+      read -r -p "$(echo -e "${YELLOW}${prompt} [y/N]: ${NC}")" reply || true
+      reply="${reply:-N}"
+    fi
+    [[ "$reply" =~ ^[Yy]$ ]]
+    return $?
   fi
-  [[ "$reply" =~ ^[Yy]$ ]]
+
+  local selected=1
+  [[ "$default" =~ ^[Yy]$ ]] && selected=0
+
+  echo -e "  ${YELLOW}[?]${NC} ${BOLD}${prompt}${NC} ${DIM}(←/→ move, Enter confirm)${NC}"
+  printf '\e[?25l'
+  trap 'printf "\e[?25h"' RETURN
+
+  while true; do
+    if [[ $selected -eq 0 ]]; then
+      printf "\r      \e[42;30;1m  Yes  \e[0m   \e[2m No \e[0m  "
+    else
+      printf "\r      \e[2m Yes \e[0m   \e[41;37;1m  No  \e[0m  "
+    fi
+
+    local key rest=""
+    IFS= read -rsn1 key || true
+    if [[ "$key" == $'\x1b' ]]; then
+      read -rsn2 -t 0.1 rest || true
+      key+="$rest"
+    fi
+
+    case "$key" in
+      $'\x1b[D'|$'\x1b[A'|h|H) selected=0 ;;
+      $'\x1b[C'|$'\x1b[B'|l|L) selected=1 ;;
+      $'\t') selected=$(( 1 - selected )) ;;
+      y|Y) selected=0; break ;;
+      n|N) selected=1; break ;;
+      "") break ;;
+    esac
+  done
+
+  if [[ $selected -eq 0 ]]; then
+    printf "\r\033[K      ${GREEN}${BOLD}✓ Yes${NC}\n"
+    return 0
+  else
+    printf "\r\033[K      ${DIM}✗ No${NC}\n"
+    return 1
+  fi
+}
+
+# Usage: tui_select <out_var> <prompt> <default_idx_0based> <opt1> <opt2> ...
+tui_select() {
+  local out_var="$1"
+  local prompt="$2"
+  local cur="${3:-0}"
+  shift 3
+  local opts=("$@")
+  local count=${#opts[@]}
+
+  if [[ $count -eq 0 ]]; then
+    printf -v "$out_var" '%s' ""
+    return 0
+  fi
+
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    printf -v "$out_var" '%s' "${opts[$cur]}"
+    return 0
+  fi
+
+  echo -e "  ${CYAN}[?]${NC} ${BOLD}${prompt}${NC} ${DIM}(↑/↓ move, Enter select)${NC}"
+  printf '\e[?25l'
+  trap 'printf "\e[?25h"' RETURN
+
+  local drawn=0
+  while true; do
+    if [[ $drawn -eq 1 ]]; then
+      printf "\e[%dA" "$count"
+    fi
+    for i in "${!opts[@]}"; do
+      printf "\r\033[K"
+      if [[ $i -eq $cur ]]; then
+        echo -e "      ${GREEN}${BOLD}❯ ${opts[$i]}${NC}"
+      else
+        echo -e "        ${DIM}${opts[$i]}${NC}"
+      fi
+    done
+    drawn=1
+
+    local key rest=""
+    IFS= read -rsn1 key || true
+    if [[ "$key" == $'\x1b' ]]; then
+      read -rsn2 -t 0.1 rest || true
+      key+="$rest"
+    fi
+
+    case "$key" in
+      $'\x1b[A'|$'\x1b[D'|k|K) cur=$(( (cur - 1 + count) % count )) ;;
+      $'\x1b[B'|$'\x1b[C'|j|J) cur=$(( (cur + 1) % count )) ;;
+      "") break ;;
+    esac
+  done
+
+  printf -v "$out_var" '%s' "${opts[$cur]}"
+}
+
+# Usage: tui_multiselect <out_array_name> <prompt> <opt1> <opt2> ...
+# All options start selected by default; Space toggles, 'a' toggles all/none, Enter confirms.
+tui_multiselect() {
+  local out_arr="$1"
+  local prompt="$2"
+  shift 2
+  local opts=("$@")
+  local count=${#opts[@]}
+
+  if [[ $count -eq 0 ]]; then
+    eval "${out_arr}=()"
+    return 0
+  fi
+
+  local -a sel=()
+  for ((i=0; i<count; i++)); do sel+=("1"); done
+
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    eval "${out_arr}=(\"\${opts[@]}\")"
+    return 0
+  fi
+
+  echo -e "  ${CYAN}[?]${NC} ${BOLD}${prompt}${NC} ${DIM}(↑/↓ move, Space toggle, a all/none, Enter confirm)${NC}"
+  printf '\e[?25l'
+  trap 'printf "\e[?25h"' RETURN
+
+  local cur=0
+  local win_size=14
+  (( count < win_size )) && win_size=$count
+  local offset=0
+  local drawn=0
+
+  while true; do
+    if (( cur < offset )); then
+      offset=$cur
+    elif (( cur >= offset + win_size )); then
+      offset=$(( cur - win_size + 1 ))
+    fi
+
+    if [[ $drawn -eq 1 ]]; then
+      printf "\e[%dA" "$win_size"
+    fi
+
+    for ((row=0; row<win_size; row++)); do
+      local idx=$(( offset + row ))
+      local box="[ ]"
+      [[ "${sel[$idx]}" == "1" ]] && box="${GREEN}[✓]${NC}"
+      printf "\r\033[K"
+      if [[ $idx -eq $cur ]]; then
+        echo -e "      ${CYAN}${BOLD}❯${NC} ${box} ${BOLD}${opts[$idx]}${NC}"
+      else
+        echo -e "        ${box} ${opts[$idx]}"
+      fi
+    done
+    drawn=1
+
+    local key rest=""
+    IFS= read -rsn1 key || true
+    if [[ "$key" == $'\x1b' ]]; then
+      read -rsn2 -t 0.1 rest || true
+      key+="$rest"
+    fi
+
+    case "$key" in
+      $'\x1b[A'|k|K) cur=$(( (cur - 1 + count) % count )) ;;
+      $'\x1b[B'|j|J) cur=$(( (cur + 1) % count )) ;;
+      " ")
+        if [[ "${sel[$cur]}" == "1" ]]; then sel[$cur]="0"; else sel[$cur]="1"; fi
+        ;;
+      a|A)
+        local any_off=0
+        for ((i=0; i<count; i++)); do [[ "${sel[$i]}" == "0" ]] && any_off=1 && break; done
+        local target="0"
+        [[ $any_off -eq 1 ]] && target="1"
+        for ((i=0; i<count; i++)); do sel[$i]="$target"; done
+        ;;
+      "") break ;;
+    esac
+  done
+
+  local -a result=()
+  for ((i=0; i<count; i++)); do
+    [[ "${sel[$i]}" == "1" ]] && result+=("${opts[$i]}")
+  done
+  eval "${out_arr}=(\"\${result[@]}\")"
 }
 
 load_env() {
