@@ -9,13 +9,22 @@ ensure_rclone
 require_projects_list
 
 DRY_RUN_FLAG=()
-if [[ "${1:-}" == "--dry-run" ]]; then
-  DRY_RUN_FLAG=(--dry-run)
-  warn "Running in DRY-RUN mode (no changes will be made on Google Drive)."
-fi
+UPDATE_FLAG=(--update)
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run)
+      DRY_RUN_FLAG=(--dry-run)
+      warn "Running in DRY-RUN mode (no changes will be made on Google Drive)."
+      ;;
+    --force)
+      UPDATE_FLAG=()
+      warn "Running with --force (will overwrite newer files on Drive)."
+      ;;
+  esac
+done
 
 DEST_BASE="$(rclone_base_dest)"
-RCLONE_COMMON=(--exclude-from "$EXCLUDES_FILE" --transfers 8 --checkers 16 --fast-list --stats-one-line -v)
+RCLONE_COMMON=(--exclude-from "$EXCLUDES_FILE" --transfers 8 --checkers 16 --fast-list --stats-one-line -v "${UPDATE_FLAG[@]}")
 
 header "1. Syncing Antigravity State (~/.gemini) -> Drive"
 if [[ -d "$LOCAL_GEMINI_DIR" ]]; then
@@ -58,4 +67,4 @@ rclone copyto "$EXCLUDES_FILE" "${DEST_BASE}/meta/excludes.txt" "${DRY_RUN_FLAG[
 rclone copyto "$PROJECTS_LIST_FILE" "${DEST_BASE}/meta/sync-projects.txt" "${DRY_RUN_FLAG[@]}"
 rclone sync "${ROOT_DIR}/scripts/vm" "${DEST_BASE}/meta/vm-scripts" "${DRY_RUN_FLAG[@]}"
 
-success "Push to Google Drive complete! Next step: run './agy-sync provision'."
+success "Push to Google Drive complete! Next step: run 'ragy provision'."

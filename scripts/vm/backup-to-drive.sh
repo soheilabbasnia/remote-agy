@@ -54,4 +54,9 @@ if [[ "$SYNC_GIT_AUTH" == "yes" ]]; then
   [[ -d "${HOME}/.ssh" ]] && rclone sync "${HOME}/.ssh" "${DEST_BASE}/git-auth/.ssh" --transfers 4
 fi
 
+# 4. Sync Antigravity multi-account profiles if present
+if [[ -d "${HOME}/.agy-profiles" ]]; then
+  rclone sync "${HOME}/.agy-profiles" "${DEST_BASE}/agy-profiles" --transfers 4
+fi
+
 echo "[$(date -Iseconds)] Backup finished successfully."

@@ -57,12 +57,13 @@ success "VM dependencies installed."
 header "3. Transferring rclone.conf & Sync Scripts to VM"
 RCLONE_CONF_PATH="$(rclone config file | tail -n 1 | xargs)"
 if [[ ! -f "$RCLONE_CONF_PATH" ]]; then
-  die "rclone.conf not found at ${RCLONE_CONF_PATH}. Run './agy-sync init' first."
+  die "rclone.conf not found at ${RCLONE_CONF_PATH}. Run 'ragy init' first."
 fi
 push_file_to_vm "$RCLONE_CONF_PATH" "\$HOME/.config/rclone/rclone.conf" 600
 push_file_to_vm "$EXCLUDES_FILE" "\$HOME/agy-sync-vm/excludes.txt" 644
 push_file_to_vm "${ROOT_DIR}/scripts/vm/backup-to-drive.sh" "\$HOME/agy-sync-vm/backup-to-drive.sh" 755
 push_file_to_vm "${ROOT_DIR}/scripts/vm/restore-from-drive.sh" "\$HOME/agy-sync-vm/restore-from-drive.sh" 755
+push_file_to_vm "${ROOT_DIR}/scripts/vm/agy-account.sh" "\$HOME/agy-sync-vm/agy-account.sh" 755
 
 TMP_VM_ENV="$(mktemp)"
 cat > "$TMP_VM_ENV" <<EOF
@@ -148,5 +149,5 @@ run_freestyle vm exec "$VM_SLUG" -- bash -lc '
 echo ""
 success "VM provisioning complete!"
 echo -e "  ${BOLD}Note:${NC} If this is your first time running 'agy' on this VM and OAuth is needed,"
-echo -e "        connect via '${CYAN}./agy-sync ssh${NC}' and run '${CYAN}agy${NC}' once, or attach with '${CYAN}tmux attach -t agy${NC}'."
+echo -e "        connect via '${CYAN}ragy ssh${NC}' and run '${CYAN}agy${NC}' once, or attach with '${CYAN}tmux attach -t agy${NC}'."
 echo -e "  ${BOLD}Web UI:${NC} Open https://antigravity.google to connect to your remote session."

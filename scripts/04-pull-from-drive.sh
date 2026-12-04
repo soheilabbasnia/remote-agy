@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sync Google Drive -> Laptop (with dry-run preview & confirmation)
+# Sync Google Drive -> Laptop (Git-aware incremental merge & selective file updates)
 
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/common.sh"
@@ -8,47 +8,138 @@ load_env
 ensure_rclone
 
 SRC_BASE="$(rclone_base_dest)"
-RCLONE_COMMON=(--exclude-from "$EXCLUDES_FILE" --transfers 8 --checkers 16 --fast-list --stats-one-line -v)
+MIRROR_ROOT="${HOME}/.cache/remote-agy/drive-mirror"
+RCLONE_COMMON=(--exclude-from "$EXCLUDES_FILE" --transfers 8 --checkers 16 --fast-list --stats-one-line)
 
 DRY_ONLY=false
-if [[ "${1:-}" == "--dry-run" ]]; then
-  DRY_ONLY=true
+EXACT_MIRROR=false
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY_ONLY=true ;;
+    --exact)   EXACT_MIRROR=true ;;
+  esac
+done
+
+sync_git_project() {
+  local proj="$1"
+  local local_dir="${LOCAL_PROJECTS_DIR}/${proj}"
+  local mirror_dir="${MIRROR_ROOT}/projects/${proj}"
+
+  mkdir -p "$mirror_dir"
+  # Seed mirror from local repo on first run so rclone only downloads changed files (saves laptop bandwidth)
+  if [[ -z "$(ls -A "$mirror_dir" 2>/dev/null)" ]] && [[ -d "$local_dir" ]]; then
+    info "Seeding local cache for ${proj} to minimize download..."
+    rsync -a --exclude-from="$EXCLUDES_FILE" "${local_dir}/" "${mirror_dir}/" 2>/dev/null || cp -a "${local_dir}/." "${mirror_dir}/"
+  fi
+  info "Fetching incremental changes from Drive for Git repo: ${proj}..."
+  rclone sync "${SRC_BASE}/projects/${proj}" "$mirror_dir" "${RCLONE_COMMON[@]}"
+
+  if [[ ! -d "${local_dir}/.git" ]]; then
+    warn "Local repo not found at ${local_dir}. Cloning/copying from Drive mirror..."
+    if ! $DRY_ONLY && confirm "Create ${local_dir} from Drive?" "Y"; then
+      mkdir -p "$local_dir"
+      rsync -a --exclude-from="$EXCLUDES_FILE" "${mirror_dir}/" "${local_dir}/" 2>/dev/null || cp -a "${mirror_dir}/." "${local_dir}/"
+      success "Restored ${proj}"
+    fi
+    return 0
+  fi
+
+  # 1. Check for new commits on Drive mirror vs local repo
+  local drive_branch
+  drive_branch="$(git -C "$mirror_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "HEAD")"
+
+  git -C "$local_dir" remote remove remote-agy-drive 2>/dev/null || true
+  git -C "$local_dir" remote add remote-agy-drive "$mirror_dir"
+  git -C "$local_dir" fetch remote-agy-drive --quiet 2>/dev/null || true
+
+  local ahead_count=0
+  if [[ "$drive_branch" != "HEAD" ]] && git -C "$local_dir" rev-parse --verify "remote-agy-drive/${drive_branch}" >/dev/null 2>&1; then
+    ahead_count="$(git -C "$local_dir" rev-list --count "HEAD..remote-agy-drive/${drive_branch}" 2>/dev/null || echo 0)"
+  fi
+
+  # 2. Check for uncommitted working-tree changes in Drive mirror
+  mapfile -t dirty_files < <(git -C "$mirror_dir" status --porcelain 2>/dev/null | awk '{print $NF}' || true)
+
+  if (( ahead_count == 0 )) && [[ ${#dirty_files[@]} -eq 0 ]]; then
+    success "${proj}: already up to date with Drive."
+    git -C "$local_dir" remote remove remote-agy-drive 2>/dev/null || true
+    return 0
+  fi
+
+  echo -e "${CYAN}[${proj}] Changes detected on Drive:${NC}"
+  if (( ahead_count > 0 )); then
+    echo "  - ${ahead_count} new commit(s) on branch '${drive_branch}':"
+    git -C "$local_dir" log --oneline -n 5 "HEAD..remote-agy-drive/${drive_branch}" | sed 's/^/      /'
+  fi
+  if [[ ${#dirty_files[@]} -gt 0 ]]; then
+    echo "  - ${#dirty_files[@]} uncommitted modified/new file(s) in Drive working tree:"
+    printf '      %s\n' "${dirty_files[@]}" | head -n 15
+  fi
+
+  if $DRY_ONLY; then
+    git -C "$local_dir" remote remove remote-agy-drive 2>/dev/null || true
+    return 0
+  fi
+
+  if ! confirm "Apply only these changes to ${local_dir}?" "Y"; then
+    warn "Skipped ${proj}."
+    git -C "$local_dir" remote remove remote-agy-drive 2>/dev/null || true
+    return 0
+  fi
+
+  if (( ahead_count > 0 )); then
+    if ! git -C "$local_dir" merge --ff-only "remote-agy-drive/${drive_branch}" 2>/dev/null; then
+      warn "Fast-forward merge not possible (branches diverged). Attempting standard git merge..."
+      git -C "$local_dir" merge "remote-agy-drive/${drive_branch}" --no-edit || warn "Merge conflict in ${proj}! Resolve manually."
+    fi
+  fi
+
+  if [[ ${#dirty_files[@]} -gt 0 ]]; then
+    for rel_path in "${dirty_files[@]}"; do
+      if [[ -e "${mirror_dir}/${rel_path}" ]]; then
+        mkdir -p "${local_dir}/$(dirname "$rel_path")"
+        cp -a "${mirror_dir}/${rel_path}" "${local_dir}/${rel_path}"
+      fi
+    done
+  fi
+
+  git -C "$local_dir" remote remove remote-agy-drive 2>/dev/null || true
+  success "Updated ${proj} (only changed parts applied)."
+}
+
+header "Pulling from Google Drive -> Laptop"
+$DRY_ONLY && warn "Running in DRY-RUN mode (no local files will be modified)."
+
+# 1. Sync ~/.gemini (non-git state: update newer files unless --exact)
+info "Checking ~/.gemini..."
+if $DRY_ONLY; then
+  rclone copy --update "${SRC_BASE}/gemini" "$LOCAL_GEMINI_DIR" "${RCLONE_COMMON[@]}" --dry-run -v || true
+else
+  mkdir -p "$LOCAL_GEMINI_DIR"
+  if $EXACT_MIRROR; then
+    rclone sync "${SRC_BASE}/gemini" "$LOCAL_GEMINI_DIR" "${RCLONE_COMMON[@]}" -v
+  else
+    rclone copy --update "${SRC_BASE}/gemini" "$LOCAL_GEMINI_DIR" "${RCLONE_COMMON[@]}" -v
+  fi
+  success "Updated ~/.gemini (newer/changed files only)."
 fi
 
-header "Preview: Google Drive -> Laptop (--dry-run)"
-info "Checking changes for ~/.gemini..."
-rclone sync "${SRC_BASE}/gemini" "$LOCAL_GEMINI_DIR" "${RCLONE_COMMON[@]}" --dry-run || true
-
-info "Checking changes for Projects (${LOCAL_PROJECTS_DIR})..."
+# 2. Sync Projects (Git-aware if .git exists on Drive, otherwise rclone copy --update)
 mapfile -t REMOTE_PROJECTS < <(rclone lsf --dirs-only "${SRC_BASE}/projects" 2>/dev/null | sed 's:/$::' || true)
 for proj in "${REMOTE_PROJECTS[@]}"; do
   [[ -z "$proj" ]] && continue
-  info "  [Project: ${proj}]"
-  rclone sync "${SRC_BASE}/projects/${proj}" "${LOCAL_PROJECTS_DIR}/${proj}" "${RCLONE_COMMON[@]}" --dry-run || true
+  if rclone lsf "${SRC_BASE}/projects/${proj}/.git" >/dev/null 2>&1; then
+    sync_git_project "$proj"
+  else
+    info "Non-Git project '${proj}': checking newer/changed files..."
+    if $DRY_ONLY; then
+      rclone copy --update "${SRC_BASE}/projects/${proj}" "${LOCAL_PROJECTS_DIR}/${proj}" "${RCLONE_COMMON[@]}" --dry-run -v || true
+    elif confirm "Update non-Git project '${proj}' (newer files only)?" "Y"; then
+      mkdir -p "${LOCAL_PROJECTS_DIR}/${proj}"
+      rclone copy --update "${SRC_BASE}/projects/${proj}" "${LOCAL_PROJECTS_DIR}/${proj}" "${RCLONE_COMMON[@]}" -v
+      success "Updated ${proj}"
+    fi
+  fi
 done
 
-if $DRY_ONLY; then
-  info "Dry-run complete. No local files were modified."
-  exit 0
-fi
-
-echo ""
-if ! confirm "Apply these changes from Google Drive to your laptop?" "N"; then
-  warn "Pull cancelled. No local files were modified."
-  exit 0
-fi
-
-header "Pulling from Google Drive -> Laptop"
-mkdir -p "$LOCAL_GEMINI_DIR" "$LOCAL_PROJECTS_DIR"
-
-rclone sync "${SRC_BASE}/gemini" "$LOCAL_GEMINI_DIR" "${RCLONE_COMMON[@]}"
-success "Updated ~/.gemini"
-
-for proj in "${REMOTE_PROJECTS[@]}"; do
-  [[ -z "$proj" ]] && continue
-  mkdir -p "${LOCAL_PROJECTS_DIR}/${proj}"
-  rclone sync "${SRC_BASE}/projects/${proj}" "${LOCAL_PROJECTS_DIR}/${proj}" "${RCLONE_COMMON[@]}"
-  success "Updated project: ${proj}"
-done
-
-success "Laptop is now in sync with Google Drive!"
+success "Pull check complete!"

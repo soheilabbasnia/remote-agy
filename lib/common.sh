@@ -40,7 +40,7 @@ confirm() {
 
 load_env() {
   if [[ ! -f "$ENV_FILE" ]]; then
-    die ".env not found at ${ENV_FILE}. Run './agy-sync init' first."
+    die ".env not found at ${ENV_FILE}. Run 'ragy init' first."
   fi
   # shellcheck disable=SC1090
   set -a
@@ -62,7 +62,7 @@ load_env() {
 
 require_projects_list() {
   if [[ ! -f "$PROJECTS_LIST_FILE" ]]; then
-    die "Project selection file not found (${PROJECTS_LIST_FILE}). Run './agy-sync init' first."
+    die "Project selection file not found (${PROJECTS_LIST_FILE}). Run 'ragy init' first."
   fi
 }
 

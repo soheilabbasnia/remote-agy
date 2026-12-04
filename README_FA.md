@@ -35,25 +35,25 @@
 ```bash
 git clone https://github.com/soheilabbasnia/remote-agy.git
 cd remote-agy
-chmod +x agy-sync scripts/*.sh scripts/vm/*.sh
+chmod +x ragy scripts/*.sh scripts/vm/*.sh
 ```
 
 ### ۲. راه‌اندازی اولیه روی لپ‌تاپ
 ```bash
-./agy-sync init
+./ragy init
 ```
-این ویزارد به‌صورت خودکار `rclone` را (در صورت نبودن) نصب می‌کند، اتصال به گوگل درایو را می‌گیرد، فایل `.env` را می‌سازد و لیست پوشه‌های `~/Projects` را برای انتخاب نمایش می‌دهد.
+این ویزارد به‌صورت خودکار `rclone` را نصب می‌کند، دستورات `ragy` و `remote-agy` را در `~/.local/bin` ثبت می‌کند، اتصال به گوگل درایو را می‌گیرد، فایل `.env` را می‌سازد و لیست پوشه‌های `~/Projects` را برای انتخاب نمایش می‌دهد.
 
 ### ۳. ارسال اولیه به گوگل درایو
 ```bash
-./agy-sync push
+ragy push
 ```
 
 ### ۴. ساخت و آماده‌سازی سرور Freestyle
 ```bash
-./agy-sync provision
+ragy provision
 ```
-اگر اولین بار است که `agy` روی VM اجرا می‌شود و نیاز به لاگین OAuth دارد، با `./agy-sync ssh` وارد سرور شوید و یک بار `agy` را اجرا کنید، سپس در مرورگر به **[antigravity.google](https://antigravity.google)** متصل شوید.
+اگر اولین بار است که `agy` روی VM اجرا می‌شود و نیاز به لاگین OAuth دارد، با `ragy ssh` وارد سرور شوید و یک بار `agy` را اجرا کنید، سپس در مرورگر به **[antigravity.google](https://antigravity.google)** متصل شوید.
 
 ---
 
@@ -61,13 +61,16 @@ chmod +x agy-sync scripts/*.sh scripts/vm/*.sh
 
 | دستور | توضیح |
 | :--- | :--- |
-| `./agy-sync init` | نصب پیش‌نیازها، اتصال گوگل درایو، ساخت `.env` و انتخاب پروژه‌ها |
-| `./agy-sync push [--dry-run]` | ارسال `~/.gemini` و پروژه‌های انتخابی از لپ‌تاپ به گوگل درایو |
-| `./agy-sync provision` | ساخت/تنظیم VM، بازیابی از درایو، تنظیم گیت، `cron` و اجرای `agy` در `tmux` |
-| `./agy-sync pull [--dry-run]` | دریافت تغییرات از گوگل درایو به لپ‌تاپ (همراه با پیش‌نمایش و تایید) |
-| `./agy-sync backup-vm` | اجرای فوری بکاپ روی VM به سمت گوگل درایو |
-| `./agy-sync status` | بررسی وضعیت `tmux`، `cron` و آخرین لاگ بکاپ روی سرور |
-| `./agy-sync ssh` | اتصال SSH مستقیم به سرور Freestyle |
+| `ragy init` | نصب پیش‌نیازها، ثبت `ragy`/`remote-agy`، اتصال گوگل درایو و ساخت `.env` |
+| `ragy push [--dry-run]` | ارسال `~/.gemini` و پروژه‌های انتخابی از لپ‌تاپ به گوگل درایو |
+| `ragy provision` | ساخت/تنظیم VM، بازیابی از درایو، تنظیم گیت، `cron` و اجرای `agy` در `tmux` |
+| `ragy pull [--dry-run]` | دریافت تغییرات از گوگل درایو به لپ‌تاپ (ادغام هوشمند بر اساس گیت و پیش‌نمایش) |
+| `ragy account <list\|save\|add\|switch> [name]` | مدیریت و جابه‌جایی سریع بین چند اکانت پرو آنتی‌گرویتی روی سرور بدون از دست رفتن گفتگوها |
+| `ragy backup-vm` | اجرای فوری بکاپ روی VM به سمت گوگل درایو |
+| `ragy status` | بررسی وضعیت `tmux`، `cron` و آخرین لاگ بکاپ روی سرور |
+| `ragy ssh` | اتصال SSH مستقیم به سرور Freestyle |
+
+*(تمام دستورات با نام کامل `remote-agy` هم قابل اجرا هستند.)*
 
 ---
 

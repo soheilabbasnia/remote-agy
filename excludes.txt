@@ -15,6 +15,20 @@ target/
 .turbo/
 .pytest_cache/
 .mypy_cache/
+vendor/
+.gradle/
+browser_recordings/
+
+# Heavy archives & binaries (saves laptop bandwidth)
+*.zip
+*.tar.gz
+*.tar.xz
+*.7z
+*.rar
+*.iso
+*.AppImage
+*.deb
+*.rpm
 
 # Logs & OS junk
 *.log

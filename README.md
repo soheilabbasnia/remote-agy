@@ -35,31 +35,32 @@ Designed to minimize personal internet usage by running `agy --remote-control` o
 ```bash
 git clone https://github.com/soheilabbasnia/remote-agy.git
 cd remote-agy
-chmod +x agy-sync scripts/*.sh scripts/vm/*.sh
+chmod +x ragy scripts/*.sh scripts/vm/*.sh
 ```
 
 ### 2. Initialize on your laptop
 ```bash
-./agy-sync init
+./ragy init
 ```
 The interactive wizard will:
-- Install `rclone` (if missing) and help you connect Google Drive.
+- Install `rclone` (if missing) and symlink `ragy` & `remote-agy` into `~/.local/bin/` so you can run them from anywhere.
+- Help you connect Google Drive.
 - Generate `.env` with your preferences (backup interval, VM slug, Freestyle team/API key, Git auth sync).
 - Let you pick which folders in `~/Projects` to sync.
 
 ### 3. Push your initial state to Google Drive
 ```bash
-./agy-sync push
+ragy push
 ```
-*(Use `./agy-sync push --dry-run` to preview first.)*
+*(Use `ragy push --dry-run` to preview first.)*
 
 ### 4. Provision your Freestyle VM
 ```bash
-./agy-sync provision
+ragy provision
 ```
 On your first VM run, if `agy` asks for OAuth login:
 ```bash
-./agy-sync ssh
+ragy ssh
 agy
 # Complete OAuth in browser, then attach or restart tmux:
 tmux attach -t agy
@@ -72,13 +73,16 @@ Then open **[antigravity.google](https://antigravity.google)** in your browser t
 
 | Command | Description |
 | :--- | :--- |
-| `./agy-sync init` | Install `rclone` (if needed) and run the interactive `.env` & project selection wizard |
-| `./agy-sync push [--dry-run]` | Sync `~/.gemini` and selected projects from Laptop → Google Drive |
-| `./agy-sync provision` | Create/configure Freestyle VM, restore from Drive, setup Git auth, `cron`, and `tmux` |
-| `./agy-sync pull [--dry-run]` | Sync Google Drive → Laptop (shows `--dry-run` diff and asks confirmation) |
-| `./agy-sync backup-vm` | Trigger an immediate VM → Google Drive backup |
-| `./agy-sync status` | Check VM `tmux` session, `cron` job, and latest backup log |
-| `./agy-sync ssh` | Open an interactive SSH session to the Freestyle VM |
+| `ragy init` | Install `rclone`, register `ragy`/`remote-agy`, and run the `.env` wizard |
+| `ragy push [--dry-run]` | Sync `~/.gemini` and selected projects from Laptop → Google Drive |
+| `ragy provision` | Create/configure Freestyle VM, restore from Drive, setup Git auth, `cron`, and `tmux` |
+| `ragy pull [--dry-run]` | Sync Google Drive → Laptop (Git-aware incremental merge & diff preview) |
+| `ragy account <list\|save\|add\|switch> [name]` | Switch between multiple Antigravity Pro accounts on the VM without losing chats or projects |
+| `ragy backup-vm` | Trigger an immediate VM → Google Drive backup |
+| `ragy status` | Check VM `tmux` session, `cron` job, and latest backup log |
+| `ragy ssh` | Open an interactive SSH session to the Freestyle VM |
+
+*(All commands also work with `remote-agy <command>`.)*
 
 ---
 

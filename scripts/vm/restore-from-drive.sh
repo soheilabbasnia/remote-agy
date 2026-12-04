@@ -51,7 +51,13 @@ if [[ "$SYNC_GIT_AUTH" == "yes" ]] && rclone lsf "${SRC_BASE}/git-auth" >/dev/nu
   fi
 fi
 
-# 4. Restore meta scripts/excludes if missing
+# 4. Restore Antigravity multi-account profiles if present
+if rclone lsf "${SRC_BASE}/agy-profiles" >/dev/null 2>&1; then
+  mkdir -p "${HOME}/.agy-profiles"
+  rclone sync "${SRC_BASE}/agy-profiles" "${HOME}/.agy-profiles" --transfers 4
+fi
+
+# 5. Restore meta scripts/excludes if missing
 mkdir -p "$VM_SYNC_DIR"
 rclone copyto "${SRC_BASE}/meta/excludes.txt" "${VM_SYNC_DIR}/excludes.txt" 2>/dev/null || true
 

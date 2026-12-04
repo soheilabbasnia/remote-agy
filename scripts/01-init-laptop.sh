@@ -4,10 +4,13 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/common.sh"
 
-header "Step 1: Checking Dependencies"
+header "Step 1: Checking Dependencies & Installing CLI Shortcuts"
 ensure_rclone
 ensure_freestyle
-success "Dependencies look good."
+mkdir -p "${HOME}/.local/bin"
+ln -sfn "${ROOT_DIR}/ragy" "${HOME}/.local/bin/ragy"
+ln -sfn "${ROOT_DIR}/ragy" "${HOME}/.local/bin/remote-agy"
+success "Dependencies look good. Installed 'ragy' and 'remote-agy' in ~/.local/bin."
 
 header "Step 2: Google Drive (rclone) Configuration"
 EXISTING_REMOTES="$(rclone listremotes 2>/dev/null | sed 's/:$//' || true)"
@@ -127,4 +130,4 @@ if [[ -z "$FREESTYLE_API_KEY" ]]; then
   fi
 fi
 
-success "Initialization complete! Next step: run './agy-sync push' to upload to Google Drive."
+success "Initialization complete! Next step: run 'ragy push' (or './ragy push') to upload to Google Drive."
