@@ -234,7 +234,7 @@
             <span class="action-title">1. Upload to Google Drive</span>
             <span class="badge">Client → Drive</span>
           </div>
-          <div class="action-desc">Uploads ~/.gemini, selected folders, and Git/SSH auth to Google Drive.</div>
+          <div class="action-desc">Uploads ~/.gemini, selected folders (with .git history), and Git/SSH keys so both Drive & VM stay synced.</div>
           <div class="btn-row">
             <button class="success" onclick="runCmd('push')">↑ Push to Drive</button>
             <button onclick="runCmd('push', ['--dry-run'])">Preview (Dry Run)</button>
@@ -259,7 +259,7 @@
             <span class="action-title">3. Download Changes</span>
             <span class="badge">Drive → Client</span>
           </div>
-          <div class="action-desc">Pulls latest updates from Google Drive back to your local folders (Git-aware).</div>
+          <div class="action-desc">Git repos merge incrementally from Drive without overwriting local work; non-Git folders copy newer files.</div>
           <div class="btn-row">
             <button class="warn" onclick="runCmd('pull')">↓ Pull from Drive</button>
             <button onclick="runCmd('pull', ['--dry-run'])">Preview (Dry Run)</button>
@@ -448,7 +448,10 @@
         selectedSet = new Set();
       }
       for (const c of (st.projects.custom || [])) {
-        if (!customFolders.includes(c)) customFolders.push(c);
+        const p = typeof c === 'string' ? c : c.path;
+        if (!customFolders.some(x => x.path === p)) {
+          customFolders.push(typeof c === 'string' ? { path: c, hasGit: false } : c);
+        }
       }
 
       renderFolderLists();
@@ -462,12 +465,16 @@
     function getAllFolderItems() {
       const base = currentState ? currentState.env.LOCAL_PROJECTS_DIR : '';
       const items = [];
-      for (const name of (currentState?.projects?.all || [])) {
-        items.push({ value: name, label: name, fullPath: base + '/' + name });
+      for (const entry of (currentState?.projects?.all || [])) {
+        const name = typeof entry === 'string' ? entry : entry.name;
+        const hasGit = typeof entry === 'object' ? Boolean(entry.hasGit) : false;
+        items.push({ value: name, label: name, fullPath: base + '/' + name, hasGit });
       }
-      for (const full of customFolders) {
+      for (const entry of customFolders) {
+        const full = typeof entry === 'string' ? entry : entry.path;
+        const hasGit = typeof entry === 'object' ? Boolean(entry.hasGit) : false;
         const parts = full.split('/').filter(Boolean);
-        items.push({ value: full, label: parts[parts.length - 1] || full, fullPath: full });
+        items.push({ value: full, label: parts[parts.length - 1] || full, fullPath: full, hasGit });
       }
       return items;
     }
@@ -500,6 +507,13 @@
           };
           left.appendChild(cb);
           left.appendChild(document.createTextNode(it.label));
+          const tag = document.createElement('span');
+          tag.className = 'badge';
+          tag.style.cssText = it.hasGit
+            ? 'font-size:0.68rem;padding:1px 7px;background:rgba(34,197,94,0.14);color:#86efac;border-color:rgba(34,197,94,0.35);'
+            : 'font-size:0.68rem;padding:1px 7px;background:rgba(255,255,255,0.04);color:var(--muted);border-color:var(--border);';
+          tag.textContent = it.hasGit ? 'Git' : 'Folder';
+          left.appendChild(tag);
           row.appendChild(left);
           const right = document.createElement('span');
           right.style.cssText = 'display:flex;align-items:center;gap:8px;';
@@ -514,7 +528,7 @@
             rm.title = 'Remove custom folder';
             rm.onclick = (e) => {
               e.preventDefault();
-              customFolders = customFolders.filter(p => p !== it.value);
+              customFolders = customFolders.filter(p => p.path !== it.value);
               selectedSet.delete(it.value);
               renderFolderLists();
             };
@@ -553,7 +567,7 @@
       if (modalParentPath) loadModalDir(modalParentPath);
     }
 
-    function toggleFolderSelection(fullPath, forceAdd = null) {
+    function toggleFolderSelection(fullPath, forceAdd = null, hasGit = false) {
       const base = (currentState?.env?.LOCAL_PROJECTS_DIR || '').replace(/\/+$/, '');
       let val = fullPath;
       if (base && fullPath.startsWith(base + '/') && !fullPath.slice(base.length + 1).includes('/')) {
@@ -562,10 +576,12 @@
       const isSelected = selectedSet.has(val);
       const shouldAdd = forceAdd !== null ? forceAdd : !isSelected;
       if (shouldAdd) {
-        if (val.startsWith('/') && !customFolders.includes(val)) customFolders.push(val);
+        if (val.startsWith('/') && !customFolders.some(x => x.path === val)) {
+          customFolders.push({ path: val, hasGit });
+        }
         selectedSet.add(val);
       } else {
-        customFolders = customFolders.filter(p => p !== val);
+        customFolders = customFolders.filter(p => p.path !== val);
         selectedSet.delete(val);
       }
       renderFolderLists();
@@ -610,7 +626,7 @@
         const nameBtn = document.createElement('span');
         nameBtn.className = 'folder-left';
         nameBtn.style.flex = '1';
-        nameBtn.textContent = '📁 ' + d.name;
+        nameBtn.textContent = (d.hasGit ? '⎇ ' : '📁 ') + d.name + (d.hasGit ? ' [Git]' : '');
         nameBtn.ondblclick = () => loadModalDir(d.path);
 
         const val = (base && d.path.startsWith(base + '/') && !d.path.slice(base.length + 1).includes('/'))
@@ -628,7 +644,7 @@
         addBtn.className = added ? 'rm-btn' : 'success';
         addBtn.style.cssText = 'padding:3px 10px;font-size:0.75rem;';
         addBtn.textContent = added ? 'Remove ✕' : '+ Add';
-        addBtn.onclick = () => toggleFolderSelection(d.path);
+        addBtn.onclick = () => toggleFolderSelection(d.path, null, d.hasGit);
 
         acts.appendChild(openBtn);
         acts.appendChild(addBtn);

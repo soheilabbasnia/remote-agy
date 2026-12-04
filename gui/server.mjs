@@ -95,8 +95,11 @@ function getProjectsInfo(projectsDir) {
   if (fs.existsSync(projectsDir)) {
     all = fs.readdirSync(projectsDir, { withFileTypes: true })
       .filter(d => d.isDirectory() && !d.name.startsWith('.'))
-      .map(d => d.name)
-      .sort();
+      .map(d => ({
+        name: d.name,
+        hasGit: fs.existsSync(path.join(projectsDir, d.name, '.git')),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
   }
   let selected = [];
   if (fs.existsSync(PROJECTS_LIST_FILE)) {
@@ -105,7 +108,9 @@ function getProjectsInfo(projectsDir) {
       .map(s => s.trim())
       .filter(Boolean);
   }
-  const custom = selected.filter(s => s.startsWith('/'));
+  const custom = selected
+    .filter(s => s.startsWith('/'))
+    .map(p => ({ path: p, hasGit: fs.existsSync(path.join(p, '.git')) }));
   return { all, custom, selected };
 }
 
@@ -198,7 +203,11 @@ const server = http.createServer(async (req, res) => {
       const entries = fs.readdirSync(target, { withFileTypes: true });
       const dirs = entries
         .filter(d => d.isDirectory() && !d.name.startsWith('.'))
-        .map(d => ({ name: d.name, path: path.join(target, d.name) }))
+        .map(d => ({
+          name: d.name,
+          path: path.join(target, d.name),
+          hasGit: fs.existsSync(path.join(target, d.name, '.git')),
+        }))
         .sort((a, b) => a.name.localeCompare(b.name));
       const parent = path.dirname(target);
       const shortcuts = [
