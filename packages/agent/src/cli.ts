@@ -498,10 +498,12 @@ async function runCliSync(direction: 'sync' | 'push' | 'pull') {
   };
 
   for (const p of projects) {
+    const projectDir = identity?.role === 'vm' ? (p.vmPath || p.localPath) : p.localPath;
+    const effectiveProject = projectDir === p.localPath ? p : { ...p, localPath: projectDir };
     try {
       if (p.type === 'git') {
         if (!p.originUrl && (direction === 'push' || direction === 'sync') && identity && !gOpts.dryRun) {
-          const remoteRes = await execCmd('git', ['-C', p.localPath, 'remote', 'get-url', 'origin']).catch(() => null);
+          const remoteRes = await execCmd('git', ['-C', projectDir, 'remote', 'get-url', 'origin']).catch(() => null);
           const detectedUrl = remoteRes?.exitCode === 0 ? remoteRes.stdout.trim() : '';
           if (detectedUrl) {
             p.originUrl = detectedUrl;
@@ -516,11 +518,11 @@ async function runCliSync(direction: 'sync' | 'push' | 'pull') {
             onLine('system', `[git] Auto-populated originUrl for '${p.name}': ${detectedUrl}`);
           }
         }
-        await syncGitProject({ project: p, direction, dryRun: gOpts.dryRun, onLine });
+        await syncGitProject({ project: effectiveProject, direction, dryRun: gOpts.dryRun, onLine });
       } else {
         const b = resolveBucket(buckets, p.bucketId);
         await syncFolderProject({
-          project: p,
+          project: effectiveProject,
           bucket: b,
           resticPassword: resticPass,
           direction: direction === 'pull' ? 'pull' : 'push',

@@ -511,7 +511,7 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
     }
 
     const devices = this.listDevices();
-    const vmTargeted = new Set<JobType>(['account_save', 'account_switch', 'account_add', 'backup_vm']);
+    const vmTargeted = new Set<JobType>(['account_save', 'account_switch', 'account_add', 'backup_vm', 'pull']);
     const clientTargeted = new Set<JobType>(['provision_vm', 'migrate_vm', 'fast_start_vm']);
 
     let targetDevice: Device | undefined;
@@ -521,7 +521,7 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
       targetDevice =
         devices.find((d) => d.role === 'vm' && d.status !== 'offline' && (!params.targetId || d.vmSlug === params.targetId)) ??
         devices.find((d) => d.role === 'vm' && d.status !== 'offline');
-      if (!targetDevice && params.jobType === 'backup_vm') {
+      if (!targetDevice && (params.jobType === 'backup_vm' || params.jobType === 'pull')) {
         targetDevice = devices.find((d) => d.role === 'client' && d.status !== 'offline');
       }
     } else if (clientTargeted.has(params.jobType)) {

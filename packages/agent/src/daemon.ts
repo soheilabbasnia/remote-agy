@@ -344,10 +344,12 @@ export class RagyDaemon {
               : projects;
 
             for (const p of targetProjects) {
+              const projectDir = identity?.role === 'vm' ? (p.vmPath || p.localPath) : p.localPath;
+              const effectiveProject = projectDir === p.localPath ? p : { ...p, localPath: projectDir };
               try {
               if (p.type === 'git') {
                 if (!p.originUrl && (direction === 'push' || direction === 'sync') && identity && !msg.dryRun) {
-                  const remoteRes = await execCmd('git', ['-C', p.localPath, 'remote', 'get-url', 'origin']).catch(() => null);
+                  const remoteRes = await execCmd('git', ['-C', projectDir, 'remote', 'get-url', 'origin']).catch(() => null);
                   const detectedUrl = remoteRes?.exitCode === 0 ? remoteRes.stdout.trim() : '';
                   if (detectedUrl) {
                     p.originUrl = detectedUrl;
@@ -362,11 +364,11 @@ export class RagyDaemon {
                     onLine('system', `[git] Auto-populated originUrl for '${p.name}': ${detectedUrl}`);
                   }
                 }
-                await syncGitProject({ project: p, direction, dryRun: msg.dryRun, onLine, signal: controller.signal });
+                await syncGitProject({ project: effectiveProject, direction, dryRun: msg.dryRun, onLine, signal: controller.signal });
               } else {
                 const b = resolveBucket(buckets, p.bucketId);
                 await syncFolderProject({
-                  project: p,
+                  project: effectiveProject,
                   bucket: b,
                   resticPassword: resticPass,
                   direction: direction === 'pull' ? 'pull' : 'push',
@@ -380,11 +382,11 @@ export class RagyDaemon {
 
               if (identity && cfg.vaultMasterKey && !msg.dryRun) {
                 if (direction === 'push' || direction === 'sync') {
-                  const files = await discoverEnvFiles(p.localPath, p.envFiles);
+                  const files = await discoverEnvFiles(projectDir, p.envFiles);
                   for (const fn of files) {
                     const blob = await sealEnvFile({
                       projectId: p.id,
-                      projectDir: p.localPath,
+                      projectDir,
                       filename: fn,
                       vaultMasterKey: cfg.vaultMasterKey,
                       deviceId: identity.deviceId,
@@ -406,7 +408,7 @@ export class RagyDaemon {
                     const { blobs } = (await envRes.json()) as { blobs: Array<Parameters<typeof unsealEnvBlob>[0]> };
                     for (const b of blobs) {
                       const plain = await unsealEnvBlob(b, cfg.vaultMasterKey);
-                      await writeRestoredEnvFile(p.localPath, b.filename, plain);
+                      await writeRestoredEnvFile(projectDir, b.filename, plain);
                     }
                   }
                 }
@@ -461,14 +463,15 @@ export class RagyDaemon {
               ? projects.filter((p) => p.id === msg.targetId || p.name === msg.targetId)
               : projects;
             for (const p of targetProjects) {
+              const projectDir = identity?.role === 'vm' ? (p.vmPath || p.localPath) : p.localPath;
               if (msg.jobType === 'env_push') {
-                const files = await discoverEnvFiles(p.localPath, p.envFiles);
+                const files = await discoverEnvFiles(projectDir, p.envFiles);
                 for (const fn of files) {
                   onLine('system', `[env] Encrypting & pushing ${p.name}/${fn}...`);
                   if (msg.dryRun) continue;
                   const blob = await sealEnvFile({
                     projectId: p.id,
-                    projectDir: p.localPath,
+                    projectDir,
                     filename: fn,
                     vaultMasterKey: cfg.vaultMasterKey,
                     deviceId: identity.deviceId,
@@ -492,7 +495,7 @@ export class RagyDaemon {
                     onLine('system', `[env] Pulling & decrypting ${p.name}/${b.filename}...`);
                     if (msg.dryRun) continue;
                     const plain = await unsealEnvBlob(b, cfg.vaultMasterKey);
-                    await writeRestoredEnvFile(p.localPath, b.filename, plain);
+                    await writeRestoredEnvFile(projectDir, b.filename, plain);
                   }
                 }
               }
