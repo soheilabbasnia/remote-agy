@@ -1,0 +1,373 @@
+import React from 'react';
+import type {
+  AlertRecord,
+  Device,
+  JobType,
+  R2BucketPublic,
+  SnapshotRecord,
+  VmRecord,
+} from '@remote-agy/core';
+import { AlertIcon, StatusDot } from './MonochromeIcons.js';
+
+interface OverviewViewProps {
+  devices: Device[];
+  vms: VmRecord[];
+  buckets: R2BucketPublic[];
+  snapshots: SnapshotRecord[];
+  alerts: AlertRecord[];
+  oauthBanner: { jobId: string; profileName: string; url: string } | null;
+  onDismissAlert: (id: string) => void;
+  onClearOAuthBanner: () => void;
+  onDispatchJob: (jobType: JobType, targetId?: string) => void;
+}
+
+function daysUntil(iso: string): number {
+  return Math.max(0, Math.ceil((Date.parse(iso) - Date.now()) / (1000 * 60 * 60 * 24)));
+}
+
+export function OverviewView({
+  devices,
+  vms,
+  buckets,
+  snapshots,
+  alerts,
+  oauthBanner,
+  onDismissAlert,
+  onClearOAuthBanner,
+  onDispatchJob,
+}: OverviewViewProps) {
+  const totalQuotaGB = buckets.reduce((acc, b) => acc + b.quotaLimitGB, 0);
+  const totalUsedGB = buckets.reduce((acc, b) => acc + b.usedBytes / 1024 ** 3, 0);
+  const totalPct = totalQuotaGB > 0 ? Math.min(100, (totalUsedGB / totalQuotaGB) * 100) : 0;
+
+  return (
+    <div className="space-y-6">
+      {/* Live OAuth Banner */}
+      {oauthBanner && (
+        <div
+          className="p-4 rounded border flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-strong)',
+          }}
+        >
+          <div className="min-w-0">
+            <div className="text-sm font-mono font-semibold">
+              [OAUTH REQUIRED] Antigravity Login ({oauthBanner.profileName})
+            </div>
+            <div className="text-sm truncate" style={{ color: 'var(--text-secondary)' }}>
+              {oauthBanner.url}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <a
+              href={oauthBanner.url}
+              target="_blank"
+              rel="noreferrer"
+              className="px-3 py-1 text-sm font-medium rounded"
+              style={{ backgroundColor: 'var(--cta-bg)', color: 'var(--cta-text)' }}
+            >
+              Open OAuth Link
+            </a>
+            <button
+              type="button"
+              onClick={onClearOAuthBanner}
+              className="px-2.5 py-1.5 text-sm rounded border"
+              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Action Bar */}
+      <div
+        className="p-4 rounded border flex flex-wrap items-center justify-between gap-2"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          {(
+            [
+              ['sync_all', 'Sync All', true],
+              ['push', 'Push', false],
+              ['pull', 'Pull', false],
+              ['backup_vm', 'Backup VM', false],
+              ['provision_vm', 'Provision / Fast Start VM', false],
+            ] as const
+          ).map(([jobType, label, primary]) => (
+            <button
+              key={jobType}
+              type="button"
+              onClick={() => onDispatchJob(jobType)}
+              className="px-3.5 py-2 text-sm font-medium rounded border transition-colors"
+              style={
+                primary
+                  ? {
+                      backgroundColor: 'var(--cta-bg)',
+                      color: 'var(--cta-text)',
+                      borderColor: 'var(--cta-bg)',
+                    }
+                  : {
+                      backgroundColor: 'var(--btn-sec-bg)',
+                      color: 'var(--btn-sec-text)',
+                      borderColor: 'var(--btn-sec-border)',
+                    }
+              }
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          onClick={() => onDispatchJob('storage_stats')}
+          className="px-3.5 py-2 text-sm font-mono rounded border"
+          style={{
+            backgroundColor: 'var(--btn-sec-bg)',
+            color: 'var(--text-secondary)',
+            borderColor: 'var(--btn-sec-border)',
+          }}
+        >
+          Refresh R2 Stats
+        </button>
+      </div>
+
+      {/* Active Alerts */}
+      {alerts.length > 0 && (
+        <div className="space-y-2">
+          <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+            Active Alerts
+          </h2>
+          {alerts.map((a) => (
+            <div
+              key={a.id}
+              className="p-4 rounded border border-dashed flex items-start justify-between gap-3"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--text-secondary)',
+              }}
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertIcon className="w-4 h-4 mt-0.5 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold">{a.title}</div>
+                  <div className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+                    {a.detail}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onDismissAlert(a.id)}
+                className="text-sm font-mono px-2 py-0.5 border rounded shrink-0"
+                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Devices & VMs Grid */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div
+          className="p-5 rounded border space-y-3"
+          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+              Connected Devices ({devices.length})
+            </h2>
+          </div>
+          {devices.length === 0 ? (
+            <div className="text-sm" style={{ color: 'var(--text-muted)' }}>
+              No paired devices yet. Run <code className="font-mono">ragy pair</code> on your machine.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {devices.map((d) => (
+                <div
+                  key={d.id}
+                  className="p-2.5 rounded border flex items-center justify-between gap-2"
+                  style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <StatusDot state={d.status === 'online' ? 'online' : d.status === 'syncing' ? 'syncing' : 'offline'} />
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium truncate">
+                        {d.name}{' '}
+                        <span className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                          [{d.role.toUpperCase()}]
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono truncate" style={{ color: 'var(--text-secondary)' }}>
+                        {d.hostname} • {d.os}/{d.arch}
+                        {d.activeAccount ? ` • agy:${d.activeAccount}` : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
+                    {d.status.toUpperCase()}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Freestyle VMs Summary */}
+        <div
+          className="p-5 rounded border space-y-3"
+          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+        >
+          <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+            Freestyle Cloud VMs ({vms.length})
+          </h2>
+          {vms.length === 0 ? (
+            <div className="text-sm" style={{ color: 'var(--text-muted)' }}>
+              No VMs registered yet. Add one in VMs, Accounts & Storage.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {vms.map((vm) => {
+                const daysLeft = daysUntil(vm.expiresAt);
+                const expiring = vm.status === 'expiring' || daysLeft <= 5;
+                return (
+                  <div
+                    key={vm.id}
+                    className="p-2.5 rounded border flex items-center justify-between gap-2"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: expiring ? 'var(--text-secondary)' : 'var(--border-subtle)',
+                      borderStyle: expiring ? 'dashed' : 'solid',
+                    }}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <StatusDot state={vm.status === 'online' ? 'online' : expiring ? 'warning' : 'offline'} />
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium truncate">
+                          {vm.slug}{' '}
+                          {vm.primary && (
+                            <span className="font-mono text-[10px] px-1 border rounded" style={{ borderColor: 'var(--border-active)' }}>
+                              PRIMARY
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] font-mono truncate" style={{ color: 'var(--text-secondary)' }}>
+                          {vm.snapshot} • cron {vm.backupIntervalMin}m • expires {daysLeft}d
+                        </div>
+                      </div>
+                    </div>
+                    {expiring && (
+                      <span className="text-[10px] font-mono font-semibold shrink-0">
+                        [EXPIRING {daysLeft}D]
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* R2 Storage Pool Overview */}
+      <div
+        className="p-5 rounded border space-y-3"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+      >
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+            R2 Storage Pool ({totalUsedGB.toFixed(2)} / {totalQuotaGB.toFixed(1)} GB)
+          </h2>
+          <span className="text-sm font-mono" style={{ color: 'var(--text-secondary)' }}>
+            {totalPct.toFixed(1)}%
+          </span>
+        </div>
+
+        <div className="w-full h-2 rounded overflow-hidden" style={{ backgroundColor: 'var(--bg-elevated)' }}>
+          <div
+            className="h-full transition-all"
+            style={{ width: `${totalPct}%`, backgroundColor: 'var(--text-primary)' }}
+          />
+        </div>
+
+        {buckets.length > 0 && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1">
+            {buckets.map((b) => {
+              const usedGB = b.usedBytes / 1024 ** 3;
+              const pct = Math.min(100, (usedGB / b.quotaLimitGB) * 100);
+              return (
+                <div
+                  key={b.id}
+                  className="p-2.5 rounded border space-y-1.5"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: pct >= b.softThresholdPct ? 'var(--text-secondary)' : 'var(--border-subtle)',
+                    borderStyle: pct >= b.softThresholdPct ? 'dashed' : 'solid',
+                  }}
+                >
+                  <div className="flex items-center justify-between text-sm">
+                    <span className="font-medium truncate">{b.label}</span>
+                    <span className="font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      {usedGB.toFixed(2)}/{b.quotaLimitGB} GB
+                    </span>
+                  </div>
+                  <div className="w-full h-1.5 rounded overflow-hidden" style={{ backgroundColor: 'var(--bg-canvas)' }}>
+                    <div
+                      className="h-full"
+                      style={{ width: `${pct}%`, backgroundColor: 'var(--text-primary)' }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Recent Snapshot Timeline */}
+      <div
+        className="p-5 rounded border space-y-3"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+      >
+        <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+          Recent Restic Snapshots
+        </h2>
+        {snapshots.length === 0 ? (
+          <div className="text-sm" style={{ color: 'var(--text-muted)' }}>
+            No snapshots recorded yet. Run <code className="font-mono">Refresh R2 Stats</code> or trigger a sync.
+          </div>
+        ) : (
+          <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+            {snapshots.slice(0, 8).map((s) => (
+              <div key={s.id} className="py-2 flex items-center justify-between gap-2 text-sm">
+                <div className="min-w-0">
+                  <span className="font-mono font-semibold">{s.shortId}</span>{' '}
+                  <span style={{ color: 'var(--text-secondary)' }}>{s.hostname}</span>{' '}
+                  <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {new Date(s.time).toLocaleString()}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onDispatchJob('snapshot_restore', s.id)}
+                  className="px-2 py-0.5 text-sm font-mono rounded border shrink-0"
+                  style={{
+                    backgroundColor: 'var(--btn-sec-bg)',
+                    borderColor: 'var(--btn-sec-border)',
+                    color: 'var(--btn-sec-text)',
+                  }}
+                >
+                  Restore
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

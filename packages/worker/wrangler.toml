@@ -1,0 +1,29 @@
+name = "remote-agy-control-plane"
+main = "src/index.ts"
+compatibility_date = "2024-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "../web/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+[durable_objects]
+bindings = [
+  { name = "CONTROL_PLANE", class_name = "ControlPlaneDO" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ControlPlaneDO"]
+
+[vars]
+# Set DEV_AUTH_BYPASS = "true" ONLY for local `wrangler dev` testing.
+# In production, configure CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD via wrangler secrets/vars.
+DEV_AUTH_BYPASS = "false"
+
+# Secrets to configure via `wrangler secret put`:
+# - ENCRYPTION_KEY (32+ char random passphrase for encrypting R2 & vault credentials at rest)
+# - ADMIN_PASSWORD (built-in admin password for Web UI login; auto-configured by `ragy setup`)
+# - CF_ACCESS_TEAM_DOMAIN (optional, e.g., https://your-team.cloudflareaccess.com)
+# - CF_ACCESS_AUD (optional, Cloudflare Access Application Audience tag)

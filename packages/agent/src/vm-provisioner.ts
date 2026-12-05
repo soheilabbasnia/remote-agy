@@ -1,0 +1,588 @@
+import os from 'node:os';
+import path from 'node:path';
+import {
+  DeviceIdentity,
+  LocalConfig,
+  RagyError,
+  randomBytes,
+  SlugSchema,
+  toHex,
+} from '@remote-agy/core';
+import { readDeviceIdentity, readLocalConfig } from './config.js';
+import { execCmd } from './exec.js';
+import { buildExpandedPath, resolveFreestyleBinary } from './prereqs.js';
+
+export interface ProvisionVmOptions {
+  slug: string;
+  snapshot?: string;
+  team?: string;
+  freestyleApiKey?: string;
+  backupIntervalMin?: 30 | 60;
+  force?: boolean;
+  workerUrl?: string;
+  originalHome?: string;
+  onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void;
+  signal?: AbortSignal;
+}
+
+async function buildFreestyleEnv(apiKey?: string): Promise<Record<string, string | undefined>> {
+  const expandedPath = await buildExpandedPath();
+  return {
+    PATH: expandedPath,
+    ...(apiKey ? { FREESTYLE_API_KEY: apiKey } : {}),
+  };
+}
+
+async function vmExec(
+  slug: string,
+  script: string,
+  opts: Pick<ProvisionVmOptions, 'freestyleApiKey' | 'onLine' | 'signal'>
+) {
+  const freestyleBin = await resolveFreestyleBinary({
+    onLog: (m) => opts.onLine?.('system', m),
+  });
+  const env = await buildFreestyleEnv(opts.freestyleApiKey);
+  const b64 = Buffer.from(script, 'utf8').toString('base64');
+  const cmd = `printf '%s' '${b64}' | base64 -d | bash -l`;
+  return execCmd(freestyleBin, ['vm', 'exec', slug, '--', 'bash', '-lc', cmd], {
+    env,
+    onLine: opts.onLine,
+    signal: opts.signal,
+  });
+}
+
+async function pushFileToVm(
+  slug: string,
+  remotePath: string,
+  content: string,
+  mode: string,
+  opts: Pick<ProvisionVmOptions, 'freestyleApiKey' | 'onLine' | 'signal'>
+): Promise<void> {
+  const freestyleBin = await resolveFreestyleBinary({
+    onLog: (m) => opts.onLine?.('system', m),
+  });
+  const env = await buildFreestyleEnv(opts.freestyleApiKey);
+  const b64 = Buffer.from(content, 'utf8').toString('base64');
+  const cmd = `mkdir -p "$(dirname "${remotePath}")" && printf '%s' '${b64}' | base64 -d > "${remotePath}" && chmod ${mode} "${remotePath}" && test -s "${remotePath}"`;
+  const res = await execCmd(freestyleBin, ['vm', 'exec', slug, '--', 'bash', '-lc', cmd], {
+    env,
+    onLine: opts.onLine,
+    signal: opts.signal,
+  });
+  if (res.exitCode !== 0) {
+    throw new RagyError({
+      code: 'ERR_FREESTYLE_FAILED',
+      message: `Failed to write non-empty '${remotePath}' on VM '${slug}'.`,
+      remediation: 'Verify Freestyle VM connectivity and permissions.',
+    });
+  }
+}
+
+async function installRagyBinaryOnVm(
+  slug: string,
+  opts: Pick<ProvisionVmOptions, 'freestyleApiKey' | 'onLine' | 'signal'>
+): Promise<void> {
+  // Locate the monorepo root relative to compiled dist/ or src/
+  const cliEntry = path.resolve(process.argv[1] || '');
+  const repoRoot = path.resolve(path.dirname(cliEntry), '..', '..', '..');
+
+  const tmpTar = path.join(os.tmpdir(), `ragy-bundle-${toHex(randomBytes(6))}.tar.gz`);
+  const fileTar = await execCmd('tar', [
+    '-czf',
+    tmpTar,
+    '-C',
+    repoRoot,
+    'package.json',
+    'packages/core/package.json',
+    'packages/core/dist',
+    'packages/agent/package.json',
+    'packages/agent/dist',
+  ]);
+  if (fileTar.exitCode === 0) {
+    const fs = await import('node:fs/promises');
+    const stat = await fs.stat(tmpTar).catch(() => null);
+    const verifyTar = await execCmd('tar', ['-tzf', tmpTar]);
+    if (!stat || stat.size === 0 || verifyTar.exitCode !== 0) {
+      await fs.rm(tmpTar, { force: true }).catch(() => {});
+      throw new RagyError({
+        code: 'ERR_FREESTYLE_FAILED',
+        message: 'Generated ragy bundle archive failed local integrity check.',
+        remediation: 'Run `npm run build` in the remote-agy repo and retry.',
+      });
+    }
+
+    const buf = await fs.readFile(tmpTar);
+    await fs.rm(tmpTar, { force: true }).catch(() => {});
+    const b64 = buf.toString('base64');
+
+    // Transfer in 32KB chunks via heredoc so we never hit E2BIG or truncated stdin over Freestyle RPC
+    await vmExec(slug, 'rm -f /tmp/ragy-bundle.b64 /tmp/ragy-bundle.tar.gz && mkdir -p "$HOME/.ragy/app" "$HOME/.local/bin"', opts);
+    const CHUNK_SIZE = 32_768;
+    for (let offset = 0; offset < b64.length; offset += CHUNK_SIZE) {
+      const chunk = b64.slice(offset, offset + CHUNK_SIZE);
+      const appendRes = await vmExec(
+        slug,
+        `cat <<'RAGY_B64_EOF' >> /tmp/ragy-bundle.b64\n${chunk}\nRAGY_B64_EOF`,
+        opts
+      );
+      if (appendRes.exitCode !== 0) {
+        throw new RagyError({
+          code: 'ERR_FREESTYLE_FAILED',
+          message: `Failed to transfer ragy bundle chunk to VM '${slug}' (exit ${appendRes.exitCode}).`,
+          remediation: 'Verify Freestyle VM connectivity and disk space.',
+        });
+      }
+    }
+
+    let extractRes = await vmExec(
+      slug,
+      'tr -d "\\r\\n" < /tmp/ragy-bundle.b64 | base64 -d > /tmp/ragy-bundle.tar.gz && tar -xzf /tmp/ragy-bundle.tar.gz -C "$HOME/.ragy/app" && rm -f /tmp/ragy-bundle.b64 /tmp/ragy-bundle.tar.gz',
+      opts
+    );
+
+    if (extractRes.exitCode !== 0) {
+      // Fallback: transfer uncompressed tar if gzip stream/tool failed on VM
+      const plainTar = path.join(os.tmpdir(), `ragy-bundle-${toHex(randomBytes(6))}.tar`);
+      const plainRes = await execCmd('tar', [
+        '-cf',
+        plainTar,
+        '-C',
+        repoRoot,
+        'package.json',
+        'packages/core/package.json',
+        'packages/core/dist',
+        'packages/agent/package.json',
+        'packages/agent/dist',
+      ]);
+      if (plainRes.exitCode === 0) {
+        const plainBuf = await fs.readFile(plainTar);
+        await fs.rm(plainTar, { force: true }).catch(() => {});
+        const plainB64 = plainBuf.toString('base64');
+        await vmExec(slug, 'rm -f /tmp/ragy-bundle.b64 /tmp/ragy-bundle.tar', opts);
+        for (let offset = 0; offset < plainB64.length; offset += CHUNK_SIZE) {
+          const chunk = plainB64.slice(offset, offset + CHUNK_SIZE);
+          await vmExec(slug, `cat <<'RAGY_B64_EOF' >> /tmp/ragy-bundle.b64\n${chunk}\nRAGY_B64_EOF`, opts);
+        }
+        extractRes = await vmExec(
+          slug,
+          'tr -d "\\r\\n" < /tmp/ragy-bundle.b64 | base64 -d > /tmp/ragy-bundle.tar && tar -xf /tmp/ragy-bundle.tar -C "$HOME/.ragy/app" && rm -f /tmp/ragy-bundle.b64 /tmp/ragy-bundle.tar',
+          opts
+        );
+      }
+    }
+
+    if (extractRes.exitCode !== 0) {
+      throw new RagyError({
+        code: 'ERR_FREESTYLE_FAILED',
+        message: `Failed to extract ragy bundle on VM '${slug}' (exit ${extractRes.exitCode}).`,
+        remediation: 'Verify Freestyle VM connectivity and disk space.',
+      });
+    }
+    const installScript = [
+      'set -e',
+      'mkdir -p "$HOME/.local/bin"',
+      'cd "$HOME/.ragy/app" && npm install --omit=dev --workspaces --ignore-scripts --silent',
+      'chmod +x "$HOME/.ragy/app/packages/agent/dist/cli.js"',
+      'ln -sf "$HOME/.ragy/app/packages/agent/dist/cli.js" "$HOME/.local/bin/ragy"',
+      'ln -sf "$HOME/.ragy/app/packages/agent/dist/cli.js" "$HOME/.local/bin/remote-agy"',
+      'sudo ln -sf "$HOME/.ragy/app/packages/agent/dist/cli.js" /usr/local/bin/ragy 2>/dev/null || true',
+      'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"',
+      'command -v ragy >/dev/null 2>&1',
+    ].join('\n');
+    const res = await vmExec(slug, installScript, opts);
+    if (res.exitCode === 0) return;
+  } else {
+    const fs = await import('node:fs/promises');
+    await fs.rm(tmpTar, { force: true }).catch(() => {});
+  }
+
+  // Fallback: npm global install if tarball unavailable
+  const fallbackRes = await vmExec(
+    slug,
+    'npm install -g @remote-agy/agent && mkdir -p "$HOME/.local/bin" && ln -sf "$(command -v ragy)" "$HOME/.local/bin/ragy" && ln -sf "$(command -v ragy)" "$HOME/.local/bin/remote-agy"',
+    opts
+  );
+  if (fallbackRes.exitCode !== 0) {
+    throw new RagyError({
+      code: 'ERR_FREESTYLE_FAILED',
+      message: `Failed to install ragy agent on VM '${slug}'.`,
+      remediation: 'Build the monorepo (`npm run build`) before provisioning so the agent bundle can be uploaded.',
+    });
+  }
+}
+
+export function buildVmReadyCheckScript(): string {
+  return [
+    'NODE_MAJOR=$(node -v 2>/dev/null | sed -E \'s/^v([0-9]+).*/\\1/\' || true)',
+    '[ -x "$HOME/.local/bin/agy" ]',
+    '[ -x "$HOME/.local/bin/ragy" ]',
+    '[ "${NODE_MAJOR:-0}" -ge 20 ]',
+    'command -v git >/dev/null 2>&1',
+    'command -v tmux >/dev/null 2>&1',
+    'command -v curl >/dev/null 2>&1',
+    'command -v unzip >/dev/null 2>&1',
+    '(command -v crontab >/dev/null 2>&1 || command -v cron >/dev/null 2>&1 || [ -x /usr/sbin/cron ])',
+    'command -v python3 >/dev/null 2>&1',
+    'command -v restic >/dev/null 2>&1',
+    'command -v gh >/dev/null 2>&1',
+  ].join(' && ') + ' && echo READY || echo INIT';
+}
+
+export function buildVmDependencyInstallScript(): string {
+  return [
+    'set -e',
+    'export DEBIAN_FRONTEND=noninteractive',
+    'SUDO=""',
+    'if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then',
+    '  SUDO="sudo"',
+    'fi',
+    'export DEBIAN_FRONTEND=noninteractive',
+    'export NEEDRESTART_MODE=a',
+    'if command -v apt-get >/dev/null 2>&1; then',
+    '  $SUDO apt-get update -qq',
+    '  $SUDO apt-get install -y -qq git tmux curl unzip cron ca-certificates gnupg python3 restic',
+    'elif command -v dnf >/dev/null 2>&1; then',
+    '  $SUDO dnf install -y git tmux curl unzip cronie ca-certificates gnupg2 python3 restic gh',
+    'elif command -v pacman >/dev/null 2>&1; then',
+    '  $SUDO pacman -S --noconfirm --needed git tmux curl unzip cronie ca-certificates gnupg python restic github-cli',
+    'elif command -v apk >/dev/null 2>&1; then',
+    '  $SUDO apk add --no-cache git tmux curl unzip dcron ca-certificates gnupg python3 restic github-cli bash',
+    'fi',
+    'NODE_MAJOR=$(node -v 2>/dev/null | sed -E \'s/^v([0-9]+).*/\\1/\' || true)',
+    'if [ "${NODE_MAJOR:-0}" -lt 20 ]; then',
+    '  if command -v apt-get >/dev/null 2>&1; then',
+    '    curl -fsSL https://deb.nodesource.com/setup_22.x | $SUDO -E bash -',
+    '    $SUDO apt-get install -y -qq nodejs',
+    '  elif command -v dnf >/dev/null 2>&1; then',
+    '    curl -fsSL https://rpm.nodesource.com/setup_22.x | $SUDO -E bash -',
+    '    $SUDO dnf install -y nodejs',
+    '  elif command -v pacman >/dev/null 2>&1; then',
+    '    $SUDO pacman -S --noconfirm --needed nodejs npm',
+    '  elif command -v apk >/dev/null 2>&1; then',
+    '    $SUDO apk add --no-cache nodejs npm',
+    '  fi',
+    'fi',
+    'if ! command -v gh >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then',
+    '  $SUDO mkdir -p -m 755 /usr/share/keyrings',
+    '  curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | $SUDO dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg 2>/dev/null',
+    '  $SUDO chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg',
+    '  echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | $SUDO tee /etc/apt/sources.list.d/github-cli.list >/dev/null',
+    '  $SUDO apt-get update -qq && $SUDO apt-get install -y -qq gh',
+    'fi',
+    'if [ ! -x "$HOME/.local/bin/agy" ] && ! command -v agy >/dev/null 2>&1; then',
+    '  curl -fsSL https://antigravity.google/cli/install.sh | bash',
+    'fi',
+    'if [ ! -x "$HOME/.local/bin/agy" ] && command -v agy >/dev/null 2>&1; then',
+    '  mkdir -p "$HOME/.local/bin"',
+    '  ln -sf "$(command -v agy)" "$HOME/.local/bin/agy"',
+    'fi',
+  ].join('\n');
+}
+
+export async function provisionFreestyleVm(opts: ProvisionVmOptions): Promise<void> {
+  const slug = SlugSchema.parse(opts.slug);
+  const snapshot = opts.snapshot || 'freestyle/ubuntu';
+  const onLine = opts.onLine;
+  const freestyleBin = await resolveFreestyleBinary({
+    onLog: (m) => onLine?.('system', m),
+  });
+  const env = await buildFreestyleEnv(opts.freestyleApiKey);
+
+  onLine?.('system', `[vm 1/8] Checking Freestyle VM '${slug}'...`);
+  const listRes = await execCmd(freestyleBin, ['vm', 'list'], { env, signal: opts.signal });
+  const exists = listRes.exitCode === 0 && new RegExp(`\\b${slug}\\b`).test(listRes.stdout);
+
+  if (!exists) {
+    const createArgs = ['vm', 'create', '--snapshot-id', snapshot, '--slug', slug, '--no-ssh'];
+    if (opts.team) createArgs.push('--team', opts.team);
+    onLine?.('system', `[vm 1/8] Creating VM '${slug}' from snapshot '${snapshot}'...`);
+    const createRes = await execCmd(freestyleBin, createArgs, { env, onLine, signal: opts.signal });
+    if (createRes.exitCode !== 0) {
+      throw new RagyError({
+        code: 'ERR_FREESTYLE_FAILED',
+        message: `Failed to create Freestyle VM '${slug}' (exit ${createRes.exitCode}).`,
+        remediation: 'Verify FREESTYLE_API_KEY and `freestyle` CLI authentication.',
+      });
+    }
+  } else if (!opts.force) {
+    const readyCheck = await vmExec(slug, buildVmReadyCheckScript(), opts);
+    if (readyCheck.stdout.includes('READY')) {
+      onLine?.('system', `[vm] '${slug}' already provisioned. Running Fast Start...`);
+      await installRagyBinaryOnVm(slug, opts);
+      await vmExec(
+        slug,
+        'tmux kill-session -t ragyd 2>/dev/null || true; pkill -f "ragy.*daemon start" 2>/dev/null || true',
+        opts
+      );
+      await ensureAgyPatchedOnVm(slug, opts);
+      onLine?.('system', '[vm] Running ragy pull --non-interactive to restore projects & ~/.gemini...');
+      await vmExec(slug, '"$HOME/.local/bin/ragy" pull --non-interactive || true', opts);
+      await vmExec(slug, 'tmux kill-session -t agy 2>/dev/null || true; pkill -x agy 2>/dev/null || true', opts);
+      await startVmServices(slug, opts.backupIntervalMin ?? 30, opts);
+      return;
+    }
+  }
+
+  onLine?.('system', '[vm 2/8] Installing dependencies (git, tmux, curl, unzip, cron, python3, restic, gh, Node.js 20+, agy, ragy)...');
+  const installScript = buildVmDependencyInstallScript();
+
+  const instRes = await vmExec(slug, installScript, opts);
+  if (instRes.exitCode !== 0) {
+    throw new RagyError({
+      code: 'ERR_FREESTYLE_FAILED',
+      message: `Dependency installation failed on VM '${slug}'.`,
+      remediation: 'Check VM network access and re-run with --force.',
+    });
+  }
+
+  await installRagyBinaryOnVm(slug, opts);
+
+  onLine?.('system', '[vm 3/8] Bootstrapping VM agent with Control Plane...');
+  const localCfg = await readLocalConfig();
+  const localIdentity = await readDeviceIdentity();
+  const workerUrl = (opts.workerUrl || localIdentity?.workerUrl || localCfg.workerUrl || '').replace(/\/$/, '');
+
+  if (workerUrl && localIdentity) {
+    const vmDeviceId = `vm_${slug}_${toHex(randomBytes(4))}`;
+    const bootRes = await fetch(`${workerUrl}/api/pair/bootstrap`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${localIdentity.deviceToken}`,
+      },
+      body: JSON.stringify({
+        deviceId: vmDeviceId,
+        deviceName: `vm:${slug}`,
+        role: 'vm',
+        hostname: slug,
+        os: 'linux',
+        arch: 'x64',
+        vmSlug: slug,
+      }),
+    });
+
+    if (bootRes.ok) {
+      const { deviceToken } = (await bootRes.json()) as { deviceToken: string };
+      const vmIdentity: DeviceIdentity = {
+        deviceId: vmDeviceId,
+        deviceName: `vm:${slug}`,
+        role: 'vm',
+        workerUrl,
+        deviceToken,
+        pairedAt: new Date().toISOString(),
+      };
+      await pushFileToVm(slug, '$HOME/.ragy/device.json', JSON.stringify(vmIdentity, null, 2) + '\n', '600', opts);
+    }
+
+    const vmConfig: LocalConfig = {
+      version: 2,
+      workerUrl,
+      vaultMasterKey: localCfg.vaultMasterKey,
+      resticPassword: localCfg.resticPassword,
+      defaultVmSlug: slug,
+      largeFileThresholdMB: localCfg.largeFileThresholdMB,
+      cachedProjects: localCfg.cachedProjects,
+      cachedBuckets: localCfg.cachedBuckets,
+      cachedVms: localCfg.cachedVms,
+    };
+    await pushFileToVm(slug, '$HOME/.ragy/config.json', JSON.stringify(vmConfig, null, 2) + '\n', '600', opts);
+
+    onLine?.('system', '[vm 4/8] Restoring GitHub Auth Vault & Antigravity profiles...');
+    const ghRes = await fetch(`${workerUrl}/api/github-vault?includeSecrets=1`, {
+      headers: { Authorization: `Bearer ${localIdentity.deviceToken}` },
+    });
+    if (ghRes.ok) {
+      const gh = (await ghRes.json()) as {
+        configured: boolean;
+        pat?: string;
+        sshPrivateKey?: string;
+        sshPublicKey?: string;
+        gitconfig?: string;
+      };
+      if (gh.configured) {
+        await vmExec(slug, 'mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"', opts);
+        if (gh.sshPrivateKey) {
+          await pushFileToVm(slug, '$HOME/.ssh/id_ed25519', gh.sshPrivateKey.trim() + '\n', '600', opts);
+        }
+        if (gh.sshPublicKey) {
+          await pushFileToVm(slug, '$HOME/.ssh/id_ed25519.pub', gh.sshPublicKey.trim() + '\n', '644', opts);
+        }
+        if (gh.gitconfig) {
+          await pushFileToVm(slug, '$HOME/.gitconfig', gh.gitconfig, '644', opts);
+        }
+        await vmExec(
+          slug,
+          'ssh-keyscan -t ed25519,rsa github.com gitlab.com > "$HOME/.ssh/known_hosts" 2>/dev/null && chmod 644 "$HOME/.ssh/known_hosts"',
+          opts
+        );
+        if (gh.pat) {
+          const patB64 = Buffer.from(gh.pat.trim() + '\n', 'utf8').toString('base64');
+          await vmExec(
+            slug,
+            `echo '${patB64}' | base64 -d | gh auth login --with-token && gh auth setup-git`,
+            opts
+          );
+        }
+      }
+    }
+
+    // Restore Antigravity (agy) encrypted account bundles from Control Plane
+    const stateRes = await fetch(`${workerUrl}/api/state`, {
+      headers: { Authorization: `Bearer ${localIdentity.deviceToken}` },
+    });
+    if (stateRes.ok) {
+      const stateData = (await stateRes.json()) as {
+        accounts?: Array<{ name: string; active: boolean }>;
+      };
+      const accounts = stateData.accounts ?? [];
+      if (accounts.length > 0) {
+        await vmExec(slug, 'mkdir -p "$HOME/.ragy/profiles" && chmod 700 "$HOME/.ragy/profiles"', opts);
+        let activeName: string | undefined;
+        for (const acc of accounts) {
+          const accRes = await fetch(`${workerUrl}/api/accounts/${encodeURIComponent(acc.name)}`, {
+            headers: { Authorization: `Bearer ${localIdentity.deviceToken}` },
+          });
+          if (!accRes.ok) continue;
+          const accData = (await accRes.json()) as { encryptedBundle?: string; active?: boolean };
+          if (accData.encryptedBundle) {
+            await pushFileToVm(
+              slug,
+              `$HOME/.ragy/profiles/${acc.name}/bundle.json`,
+              accData.encryptedBundle,
+              '600',
+              opts
+            );
+          }
+          if (acc.active || accData.active) {
+            activeName = acc.name;
+          }
+        }
+        if (activeName) {
+          await pushFileToVm(slug, '$HOME/.ragy/profiles/.active', activeName + '\n', '600', opts);
+          const safeActive = SlugSchema.parse(activeName);
+          await vmExec(
+            slug,
+            `if [ -x "$HOME/.local/bin/ragy" ]; then "$HOME/.local/bin/ragy" account switch '${safeActive}' || true; fi`,
+            opts
+          );
+        }
+      }
+    }
+  }
+
+  onLine?.('system', '[vm 5/8] Restoring ~/.gemini, IDE-to-CLI bridge, & $HOME symlink...');
+  if (opts.originalHome) {
+    const safeOrig = opts.originalHome.replace(/"/g, '\\"');
+    await vmExec(
+      slug,
+      `if [ "${safeOrig}" != "$HOME" ] && [ ! -e "${safeOrig}" ]; then sudo mkdir -p "$(dirname "${safeOrig}")" && sudo ln -s "$HOME" "${safeOrig}"; fi`,
+      opts
+    );
+  }
+
+  onLine?.('system', '[vm 6/8] Cloning Git projects, restoring non-Git folders, & injecting .env files...');
+  await vmExec(
+    slug,
+    'if [ -x "$HOME/.local/bin/ragy" ]; then "$HOME/.local/bin/ragy" pull --non-interactive || true; fi',
+    opts
+  );
+
+  onLine?.('system', '[vm 7/8] Verifying open-antigravity-patcher on ~/.local/bin/agy...');
+  await ensureAgyPatchedOnVm(slug, opts);
+
+  onLine?.('system', '[vm 8/8] Configuring flock-locked backup cron & starting tmux session agy...');
+  await startVmServices(slug, opts.backupIntervalMin ?? 30, opts);
+}
+
+export async function ensureAgyPatchedOnVm(
+  slug: string,
+  opts: Pick<ProvisionVmOptions, 'freestyleApiKey' | 'onLine' | 'signal'>
+): Promise<void> {
+  const script = [
+    'set -e',
+    'PATCHER_DIR="$HOME/.ragy/open-antigravity-patcher"',
+    'mkdir -p "$HOME/.ragy"',
+    'if [ -d "${PATCHER_DIR}/.git" ]; then',
+    '  git -C "$PATCHER_DIR" remote set-url origin https://github.com/trustybird/AvenCores-open-antigravity-patcher.git',
+    '  git -C "$PATCHER_DIR" pull --ff-only',
+    'else',
+    '  rm -rf "$PATCHER_DIR"',
+    '  git clone --depth=1 https://github.com/trustybird/AvenCores-open-antigravity-patcher.git "$PATCHER_DIR"',
+    'fi',
+    'AGY_BIN="$HOME/.local/bin/agy"',
+    'test -x "$AGY_BIN" || { echo "Error: $AGY_BIN not found or not executable" >&2; exit 1; }',
+    'command -v python3 >/dev/null 2>&1 || { echo "Error: python3 not found" >&2; exit 1; }',
+    'test -d "${PATCHER_DIR}/source" || { echo "Error: ${PATCHER_DIR}/source not found" >&2; exit 1; }',
+    'python3 -c "import packaging" >/dev/null 2>&1 || pip3 install --quiet --break-system-packages packaging >/dev/null 2>&1 || pip3 install --quiet packaging >/dev/null 2>&1 || true',
+    'STATUS="$(PYTHONPATH="${PATCHER_DIR}/source" python3 -c "from patcher.agy.patcher import get_status; print(get_status(\\"${AGY_BIN}\\")[0])")"',
+    'if [ "$STATUS" = "patched" ]; then',
+    '  echo "[+] agy CLI is already patched."',
+    'else',
+    '  echo "[*] Patching agy CLI (${STATUS})..."',
+    '  tmux kill-session -t agy 2>/dev/null || true',
+    '  pkill -x agy 2>/dev/null || true',
+    '  sleep 1',
+    '  PYTHONPATH="${PATCHER_DIR}/source" python3 -c "from patcher.agy.patcher import do_patch_agy, get_status; do_patch_agy(\\"${AGY_BIN}\\"); st = get_status(\\"${AGY_BIN}\\")[0]; print(\\"Patch status:\\", st); assert st == \\"patched\\", f\\"Expected patched, got {st}\\""',
+    'fi',
+  ].join('\n');
+  const res = await vmExec(slug, script, opts);
+  if (res.exitCode !== 0) {
+    throw new RagyError({
+      code: 'ERR_FREESTYLE_FAILED',
+      message: `Failed to patch ~/.local/bin/agy on VM '${slug}' (exit ${res.exitCode}).`,
+      remediation: 'Verify python3, git access to trustybird/AvenCores-open-antigravity-patcher, and ~/.local/bin/agy on the VM.',
+    });
+  }
+}
+
+async function startVmServices(
+  slug: string,
+  intervalMin: 30 | 60,
+  opts: Pick<ProvisionVmOptions, 'freestyleApiKey' | 'onLine' | 'signal'>
+): Promise<void> {
+  const cronExpr = intervalMin === 60 ? '0 * * * *' : '*/30 * * * *';
+  const script = [
+    'export PATH="$HOME/.local/bin:$PATH"',
+    'sudo service cron start >/dev/null 2>&1 || true',
+    'if [ -x "$HOME/.local/bin/ragy" ]; then',
+    `  CRON_LINE="${cronExpr} flock -n /tmp/ragy-backup.lock $HOME/.local/bin/ragy sync --non-interactive >> $HOME/.ragy/backup.log 2>&1"`,
+    '  (crontab -l 2>/dev/null | grep -v "ragy sync"; echo "$CRON_LINE") | crontab -',
+    '  mkdir -p "$HOME/.ragy"',
+    '  if ! tmux has-session -t ragyd 2>/dev/null && ! pgrep -f "ragy.*daemon start" >/dev/null 2>&1; then',
+    '    tmux new-session -d -s ragyd "\\"$HOME/.local/bin/ragy\\" daemon start >> \\"$HOME/.ragy/daemon.log\\" 2>&1"',
+    '  fi',
+    '  sleep 2',
+    '  if tmux has-session -t ragyd 2>/dev/null || pgrep -f "ragy.*daemon start" >/dev/null 2>&1; then',
+    '    echo "[ragyd] Daemon is running."',
+    '  else',
+    '    echo "[!] Warning: ragyd did not stay running; check ~/.ragy/daemon.log"',
+    '  fi',
+    'else',
+    '  echo "[!] Skipping cron registration: $HOME/.local/bin/ragy not found."',
+    'fi',
+    'if tmux has-session -t agy 2>/dev/null; then',
+    '  echo "[tmux] session agy is already running."',
+    'else',
+    '  tmux new-session -d -s agy "$HOME/.local/bin/agy --remote-control"',
+    '  echo "[tmux] Started session agy running: agy --remote-control"',
+    'fi',
+  ].join('\n');
+  await vmExec(slug, script, opts);
+}
+
+export async function getVmLiveStatus(
+  slug: string,
+  opts: Pick<ProvisionVmOptions, 'freestyleApiKey' | 'onLine' | 'signal'>
+): Promise<{ stdout: string; exitCode: number }> {
+  const validSlug = SlugSchema.parse(slug);
+  return vmExec(
+    validSlug,
+    [
+      'echo "User: $(whoami) | Home: $HOME"',
+      'if tmux has-session -t agy 2>/dev/null; then echo "tmux [agy]: RUNNING"; else echo "tmux [agy]: NOT RUNNING"; fi',
+      'echo "Cron:"; crontab -l 2>/dev/null | grep "ragy sync" || echo "  (none)"',
+      'echo "Last backup:"; tail -n 5 "$HOME/.ragy/backup.log" 2>/dev/null || echo "  (no log yet)"',
+    ].join('\n'),
+    opts
+  );
+}

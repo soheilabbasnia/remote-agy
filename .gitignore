@@ -2,9 +2,22 @@
 .env
 .sync-projects.txt
 rclone.conf
+.ragy/
+.wrangler/
+.dev.vars
+
+# Dependencies & builds
+node_modules/
+dist/
+build/
+coverage/
+*.tsbuildinfo
 
 # Logs & temp files
 *.log
 *.tmp
 .DS_Store
 Thumbs.db
+remote-agy-all.txt
+all-code.txt
+remote-agy-full-code.txt
