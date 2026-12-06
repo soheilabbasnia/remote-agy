@@ -104,6 +104,7 @@ export async function resticRestore(params: {
   snapshotId?: string;
   targetDir: string;
   tags?: string[];
+  excludes?: string[];
   subpath?: string;
   signal?: AbortSignal;
   onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void;
@@ -115,6 +116,9 @@ export async function resticRestore(params: {
     for (const tag of params.tags) {
       args.push('--tag', tag);
     }
+  }
+  if (params.excludes && params.excludes.length > 0) {
+    args.push(...toResticExcludeArgs(params.excludes));
   }
   const res = await execCmd('restic', args, {
     env,

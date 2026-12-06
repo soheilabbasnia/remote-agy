@@ -55,23 +55,22 @@ export async function pullGeminiState(params: {
   await checkpointGeminiSqliteDbs(geminiDir);
 
   const preserveList = params.preserveWorkspaces?.filter(Boolean) ?? [];
-  const stageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ragy-gemini-stage-'));
+  // Persistent staging dir lets Restic skip unchanged files across pulls instead of re-downloading hundreds of MB.
+  const stageDir = path.join(os.homedir(), '.ragy', 'gemini-stage');
+  await fs.mkdir(stageDir, { recursive: true });
 
-  try {
-    await resticRestore({
-      bucket: params.bucket,
-      resticPassword: params.resticPassword,
-      snapshotId: params.snapshotId,
-      targetDir: stageDir,
-      tags: ['gemini-state'],
-      onLine: params.onLine,
-      signal: params.signal,
-    });
-    await cleanStaleWalFiles(stageDir);
-    await mergeStagedGeminiIntoLocal(geminiDir, stageDir, preserveList, params.onLine);
-  } finally {
-    await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
-  }
+  await resticRestore({
+    bucket: params.bucket,
+    resticPassword: params.resticPassword,
+    snapshotId: params.snapshotId,
+    targetDir: stageDir,
+    tags: ['gemini-state'],
+    excludes: generateResticExcludes('gemini'),
+    onLine: params.onLine,
+    signal: params.signal,
+  });
+  await cleanStaleWalFiles(stageDir);
+  await mergeStagedGeminiIntoLocal(geminiDir, stageDir, preserveList, params.onLine);
 
   await bridgeIdeAndCli(params.onLine);
   await checkpointGeminiSqliteDbs(geminiDir);
