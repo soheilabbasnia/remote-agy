@@ -432,8 +432,16 @@ export class RagyDaemon {
               ? projects.filter((p) => p.id === msg.targetId)
               : projects;
 
+            const protectedSet = new Set((cfg.preserveWorkspaces ?? []).map((w) => w.toLowerCase()));
             for (const p of targetProjects) {
               const projectDir = identity?.role === 'vm' ? (p.vmPath || p.localPath) : p.localPath;
+              if (
+                protectedSet.has(p.name.toLowerCase()) ||
+                protectedSet.has(path.basename(projectDir).toLowerCase())
+              ) {
+                onLine('system', `[protect] Skipping protected local workspace '${p.name}' (${projectDir}).`);
+                continue;
+              }
               const effectiveProject = projectDir === p.localPath ? p : { ...p, localPath: projectDir };
               try {
               if (p.type === 'git') {
@@ -573,8 +581,16 @@ export class RagyDaemon {
             const targetProjects = msg.targetId
               ? projects.filter((p) => p.id === msg.targetId || p.name === msg.targetId)
               : projects;
+            const protectedSet = new Set((cfg.preserveWorkspaces ?? []).map((w) => w.toLowerCase()));
             for (const p of targetProjects) {
               const projectDir = identity?.role === 'vm' ? (p.vmPath || p.localPath) : p.localPath;
+              if (
+                protectedSet.has(p.name.toLowerCase()) ||
+                protectedSet.has(path.basename(projectDir).toLowerCase())
+              ) {
+                onLine('system', `[protect] Skipping Env Vault sync for protected local workspace '${p.name}'.`);
+                continue;
+              }
               if (msg.jobType === 'env_push') {
                 const files = await discoverEnvFiles(projectDir, p.envFiles);
                 for (const fn of files) {
