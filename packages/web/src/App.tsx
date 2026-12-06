@@ -73,11 +73,12 @@ export function App() {
   const handleDispatchJob = (
     jobType: Parameters<typeof cp.dispatchJob>[0]['jobType'],
     targetId?: string,
-    params?: Record<string, unknown>
+    params?: Record<string, unknown>,
+    deviceId?: string
   ) => {
     setJobError('');
     void cp
-      .dispatchJob({ jobType, targetId, params })
+      .dispatchJob({ jobType, targetId, deviceId, params })
       .then((res) => {
         if (!res.ok && res.error) setJobError(res.error);
       })
