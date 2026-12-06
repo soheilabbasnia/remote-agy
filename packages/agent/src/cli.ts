@@ -38,7 +38,7 @@ import { buildExpandedPath, ensureClientPrerequisites } from './prereqs.js';
 import { resolveBucket } from './r2-router.js';
 import { resticBucketRawStats, resticForgetPrune, resticListSnapshots } from './restic.js';
 import { ensureCliSymlinks, formatSetupSummaryBox, runFullSetup } from './setup.js';
-import { getVmLiveStatus, provisionFreestyleVm } from './vm-provisioner.js';
+import { getVmLiveStatus, provisionFreestyleVm, resolvePrimaryVmSlug } from './vm-provisioner.js';
 
 const program = new Command();
 
@@ -716,7 +716,8 @@ vmCmd
   .action(async (slug?: string) => {
     const gOpts = program.opts<{ json: boolean; force: boolean }>();
     const cfg = await readLocalConfig();
-    const targetSlug = slug || cfg.defaultVmSlug || 'agy-vm';
+    const identity = await readDeviceIdentity().catch(() => null);
+    const targetSlug = await resolvePrimaryVmSlug(slug, cfg, identity);
     await provisionFreestyleVm({
       slug: targetSlug,
       freestyleApiKey: cfg.freestyleApiKey,
@@ -732,14 +733,16 @@ vmCmd
 vmCmd.command('status [slug]').action(async (slug?: string) => {
   const gOpts = program.opts<{ json: boolean }>();
   const cfg = await readLocalConfig();
-  const targetSlug = slug || cfg.defaultVmSlug || 'agy-vm';
+  const identity = await readDeviceIdentity().catch(() => null);
+  const targetSlug = await resolvePrimaryVmSlug(slug, cfg, identity);
   const res = await getVmLiveStatus(targetSlug, { freestyleApiKey: cfg.freestyleApiKey });
   out({ slug: targetSlug, output: res.stdout }, gOpts.json, res.stdout);
 });
 
 vmCmd.command('ssh [slug]').action(async (slug?: string) => {
   const cfg = await readLocalConfig();
-  const targetSlug = SlugSchema.parse(slug || cfg.defaultVmSlug || 'agy-vm');
+  const identity = await readDeviceIdentity().catch(() => null);
+  const targetSlug = await resolvePrimaryVmSlug(slug, cfg, identity);
   await execCmd('freestyle', ['vm', 'ssh', targetSlug, '--real-ssh'], {
     env: cfg.freestyleApiKey ? { FREESTYLE_API_KEY: cfg.freestyleApiKey } : {},
     onLine: (_s, l) => process.stdout.write(l + '\n'),
@@ -749,7 +752,8 @@ vmCmd.command('ssh [slug]').action(async (slug?: string) => {
 vmCmd.command('backup [slug]').action(async (slug?: string) => {
   const gOpts = program.opts<{ json: boolean }>();
   const cfg = await readLocalConfig();
-  const targetSlug = SlugSchema.parse(slug || cfg.defaultVmSlug || 'agy-vm');
+  const identity = await readDeviceIdentity().catch(() => null);
+  const targetSlug = await resolvePrimaryVmSlug(slug, cfg, identity);
   const res = await execCmd(
     'freestyle',
     ['vm', 'exec', targetSlug, '--', 'bash', '-lc', '$HOME/.local/bin/ragy push --non-interactive'],

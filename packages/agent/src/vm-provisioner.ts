@@ -279,6 +279,41 @@ export function buildVmDependencyInstallScript(): string {
   ].join('\n');
 }
 
+/**
+ * Resolves the target VM slug: explicit slug > local defaultVmSlug >
+ * cached primary/first VM > Control Plane primary/first VM > 'agy-vm'.
+ */
+export async function resolvePrimaryVmSlug(
+  explicitSlug: string | undefined,
+  cfg: LocalConfig,
+  identity?: DeviceIdentity | null
+): Promise<string> {
+  const explicit = explicitSlug?.trim();
+  if (explicit) return SlugSchema.parse(explicit);
+  if (cfg.defaultVmSlug?.trim()) return SlugSchema.parse(cfg.defaultVmSlug.trim());
+
+  const cachedPrimary = cfg.cachedVms.find((v) => v.primary) ?? cfg.cachedVms[0];
+  if (cachedPrimary?.slug) return SlugSchema.parse(cachedPrimary.slug);
+
+  if (identity?.workerUrl && identity?.deviceToken) {
+    try {
+      const res = await fetch(`${identity.workerUrl.replace(/\/$/, '')}/api/state`, {
+        headers: { Authorization: `Bearer ${identity.deviceToken}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { vms?: Array<{ slug: string; primary?: boolean }> };
+        const vms = data.vms ?? [];
+        const remotePrimary = vms.find((v) => v.primary) ?? vms[0];
+        if (remotePrimary?.slug) return SlugSchema.parse(remotePrimary.slug);
+      }
+    } catch {
+      // Ignore network errors and fall back
+    }
+  }
+
+  return 'agy-vm';
+}
+
 export async function provisionFreestyleVm(opts: ProvisionVmOptions): Promise<void> {
   const slug = SlugSchema.parse(opts.slug);
   const snapshot = opts.snapshot || 'freestyle/ubuntu';

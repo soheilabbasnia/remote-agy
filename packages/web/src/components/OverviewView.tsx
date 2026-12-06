@@ -39,6 +39,7 @@ export function OverviewView({
   const totalQuotaGB = buckets.reduce((acc, b) => acc + b.quotaLimitGB, 0);
   const totalUsedGB = buckets.reduce((acc, b) => acc + b.usedBytes / 1024 ** 3, 0);
   const totalPct = totalQuotaGB > 0 ? Math.min(100, (totalUsedGB / totalQuotaGB) * 100) : 0;
+  const primaryVmSlug = (vms.find((v) => v.primary) ?? vms[0])?.slug;
 
   return (
     <div className="space-y-6">
@@ -131,7 +132,7 @@ export function OverviewView({
 
           <button
             type="button"
-            onClick={() => onDispatchJob('backup_vm')}
+            onClick={() => onDispatchJob('backup_vm', primaryVmSlug, primaryVmSlug ? { slug: primaryVmSlug } : undefined)}
             className="px-3.5 py-2 text-sm font-medium rounded border transition-colors"
             style={{
               backgroundColor: 'var(--btn-sec-bg)',
@@ -144,7 +145,7 @@ export function OverviewView({
 
           <button
             type="button"
-            onClick={() => onDispatchJob('provision_vm')}
+            onClick={() => onDispatchJob('provision_vm', primaryVmSlug, primaryVmSlug ? { slug: primaryVmSlug } : undefined)}
             className="px-3.5 py-2 text-sm font-medium rounded border transition-colors"
             style={{
               backgroundColor: 'var(--btn-sec-bg)',

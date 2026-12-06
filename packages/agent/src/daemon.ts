@@ -38,7 +38,7 @@ import { syncFolderProject, syncGitProject } from './git-sync.js';
 import { resolveBucket } from './r2-router.js';
 import { resticBucketRawStats, resticForgetPrune, resticListSnapshots } from './restic.js';
 import { connectR2Account } from './setup.js';
-import { provisionFreestyleVm } from './vm-provisioner.js';
+import { provisionFreestyleVm, resolvePrimaryVmSlug } from './vm-provisioner.js';
 
 export interface DaemonOptions {
   onLog?: (line: string) => void;
@@ -786,7 +786,11 @@ export class RagyDaemon {
                 signal: controller.signal,
               });
             } else {
-              const slug = SlugSchema.parse(String(msg.params.slug || msg.targetId || cfg.defaultVmSlug || 'agy-vm'));
+              const slug = await resolvePrimaryVmSlug(
+                String(msg.params.slug || msg.targetId || '') || undefined,
+                cfg,
+                identity
+              );
               onLine('system', `[vm] Triggering backup on '${slug}'...`);
               const res = await execCmd(
                 'freestyle',
@@ -848,7 +852,11 @@ export class RagyDaemon {
 
           case 'provision_vm':
           case 'fast_start_vm': {
-            const slug = String(msg.params.slug || msg.targetId || cfg.defaultVmSlug || 'agy-vm');
+            const slug = await resolvePrimaryVmSlug(
+              String(msg.params.slug || msg.targetId || '') || undefined,
+              cfg,
+              identity
+            );
             await provisionFreestyleVm({
               slug,
               freestyleApiKey: cfg.freestyleApiKey,
