@@ -47,8 +47,7 @@ export async function pullGeminiState(params: {
   await fs.mkdir(geminiDir, { recursive: true });
 
   const preserveList = params.preserveWorkspaces?.filter(Boolean) ?? [];
-  const preserveDir =
-    preserveList.length > 0 ? await snapshotLocalWorkspaces(geminiDir, preserveList, params.onLine) : undefined;
+  const preserveDir = await snapshotLocalWorkspaces(geminiDir, preserveList, params.onLine);
 
   try {
     await resticRestore({
@@ -94,7 +93,8 @@ async function snapshotLocalWorkspaces(
       await fs.mkdir(path.join(subTmp, 'brain'), { recursive: true });
       await fs.copyFile(dbPath, path.join(subTmp, 'conversation_summaries.db'));
 
-      const pyQuery = `
+      if (patterns.length > 0) {
+        const pyQuery = `
 import sqlite3, sys
 db_path = sys.argv[1]
 pats = sys.argv[2:]
@@ -108,20 +108,21 @@ rows = cur.execute(f"SELECT conversation_id FROM conversation_summaries WHERE {c
 for (cid,) in rows:
     print(cid)
 `;
-      const res = await execCmd('python3', ['-c', pyQuery, dbPath, ...patterns]);
-      if (res.exitCode === 0) {
-        const cids = res.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
-        for (const cid of cids) {
-          await fs.copyFile(
-            path.join(subDir, 'conversations', `${cid}.pb`),
-            path.join(subTmp, 'conversations', `${cid}.pb`)
-          ).catch(() => {});
-          await fs.cp(
-            path.join(subDir, 'brain', cid),
-            path.join(subTmp, 'brain', cid),
-            { recursive: true, force: true }
-          ).catch(() => {});
-          totalPreserved++;
+        const res = await execCmd('python3', ['-c', pyQuery, dbPath, ...patterns]);
+        if (res.exitCode === 0) {
+          const cids = res.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
+          for (const cid of cids) {
+            await fs.copyFile(
+              path.join(subDir, 'conversations', `${cid}.pb`),
+              path.join(subTmp, 'conversations', `${cid}.pb`)
+            ).catch(() => {});
+            await fs.cp(
+              path.join(subDir, 'brain', cid),
+              path.join(subTmp, 'brain', cid),
+              { recursive: true, force: true }
+            ).catch(() => {});
+            totalPreserved++;
+          }
         }
       }
     }
@@ -169,11 +170,22 @@ dest_db, src_db = sys.argv[1], sys.argv[2]
 pats = sys.argv[3:]
 conn = sqlite3.connect(dest_db)
 conn.execute("ATTACH DATABASE ? AS src", (src_db,))
-cond = " OR ".join(["workspace_uris LIKE ? OR project_id LIKE ?" for _ in pats])
-args = []
-for p in pats:
-    args.extend([f"%{p}%", f"%{p}%"])
-conn.execute(f"INSERT OR REPLACE INTO main.conversation_summaries SELECT * FROM src.conversation_summaries WHERE {cond}", args)
+# 1. Merge any local-only conversations that are missing from the restored snapshot
+conn.execute("INSERT OR IGNORE INTO main.conversation_summaries SELECT * FROM src.conversation_summaries")
+# 2. If local conversation has a newer last_modified_time, keep the newer local version
+conn.execute("""
+  INSERT OR REPLACE INTO main.conversation_summaries
+  SELECT s.* FROM src.conversation_summaries s
+  JOIN main.conversation_summaries m ON s.conversation_id = m.conversation_id
+  WHERE s.last_modified_time > m.last_modified_time
+""")
+# 3. Always preserve explicitly protected local workspaces (e.g. remote-agy)
+if pats:
+  cond = " OR ".join(["workspace_uris LIKE ? OR project_id LIKE ?" for _ in pats])
+  args = []
+  for p in pats:
+      args.extend([f"%{p}%", f"%{p}%"])
+  conn.execute(f"INSERT OR REPLACE INTO main.conversation_summaries SELECT * FROM src.conversation_summaries WHERE {cond}", args)
 conn.commit()
 `;
         await execCmd('python3', ['-c', pyMerge, destDb, tmpDb, ...patterns]);
@@ -181,7 +193,12 @@ conn.commit()
         await fs.copyFile(tmpDb, destDb).catch(() => {});
       }
     }
-    onLine?.('system', `[gemini] Restored preserved local memory & chats for [${workspaces.join(', ')}].`);
+    onLine?.(
+      'system',
+      patterns.length > 0
+        ? `[gemini] Merged memory & chats (and preserved [${workspaces.join(', ')}]).`
+        : '[gemini] Merged local & server memory and chats.'
+    );
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }

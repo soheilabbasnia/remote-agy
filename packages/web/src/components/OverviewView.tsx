@@ -118,6 +118,22 @@ export function OverviewView({
 
           <button
             type="button"
+            onClick={() => {
+              const client = devices.find((d) => d.role === 'client' && d.status !== 'offline');
+              onDispatchJob('push', undefined, undefined, client?.id);
+            }}
+            className="px-3.5 py-2 text-sm font-medium rounded border transition-colors"
+            style={{
+              backgroundColor: 'var(--btn-sec-bg)',
+              color: 'var(--btn-sec-text)',
+              borderColor: 'var(--btn-sec-border)',
+            }}
+          >
+            Laptop → Server
+          </button>
+
+          <button
+            type="button"
             onClick={() => onDispatchJob('backup_vm')}
             className="px-3.5 py-2 text-sm font-medium rounded border transition-colors"
             style={{

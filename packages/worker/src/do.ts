@@ -809,6 +809,19 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
                   });
                 }
               }
+            } else if (job.status === 'succeeded' && job.type === 'push') {
+              const sourceDev = this.listDevices().find((d) => d.id === job.deviceId);
+              if (sourceDev?.role === 'client') {
+                const onlineVm = this.listDevices().find((d) => d.role === 'vm' && d.status !== 'offline');
+                if (onlineVm) {
+                  await this.dispatchJob({
+                    jobType: 'pull',
+                    targetId: job.targetId,
+                    deviceId: onlineVm.id,
+                    dryRun: job.dryRun,
+                  });
+                }
+              }
             }
             if (job.status === 'succeeded' && job.type === 'delete_vm' && job.targetId) {
               this.sql.exec('DELETE FROM vms WHERE slug = ?', job.targetId);

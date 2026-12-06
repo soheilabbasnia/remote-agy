@@ -525,10 +525,8 @@ export class RagyDaemon {
               if (buckets.length === 0) {
                 onLine('system', '[gemini] Skipping ~/.gemini Restic snapshot (no storage bucket configured yet).');
               } else if (identity?.role === 'client') {
-                // Server (VM) is the source of truth for Antigravity memory & chats:
-                // client pulls ~/.gemini on sync_all/pull and never overwrites it on regular push.
                 if (direction === 'pull' || direction === 'sync') {
-                  onLine('system', '[gemini] Pulling Antigravity memory & chats from Server snapshot onto Laptop...');
+                  onLine('system', '[gemini] Pulling & merging Antigravity memory & chats onto Laptop...');
                   await pullGeminiState({
                     bucket: getPrimaryBucket(),
                     resticPassword: resticPass,
@@ -538,7 +536,14 @@ export class RagyDaemon {
                     signal: controller.signal,
                   });
                 } else {
-                  onLine('system', '[gemini] Skipping ~/.gemini push from Laptop (VM is source of truth).');
+                  onLine('system', '[gemini] Pushing Laptop Antigravity memory & chats for Server merge...');
+                  await pushGeminiState({
+                    bucket: getPrimaryBucket(),
+                    resticPassword: resticPass,
+                    dryRun: msg.dryRun,
+                    onLine,
+                    signal: controller.signal,
+                  });
                 }
               } else if (direction === 'pull') {
                 if (includeGemini === false) {
