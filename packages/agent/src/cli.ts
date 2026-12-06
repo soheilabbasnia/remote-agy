@@ -86,8 +86,8 @@ async function queryDaemonIpc(cmd: string, params?: Record<string, unknown>): Pr
 
 program
   .name('ragy')
-  .description('remote-agy v2.0.0 — Git-like sync & remote control for Antigravity CLI')
-  .version('2.0.0')
+  .description('remote-agy v0.12.0 — Git-like sync & remote control for Antigravity CLI')
+  .version('0.12.0')
   .option('--json', 'Output structured JSON', false)
   .option('--dry-run', 'Preview actions without modifying state', false)
   .option('-y, --yes, --non-interactive', 'Skip confirmation prompts', false)

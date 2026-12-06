@@ -69,7 +69,7 @@ async function authenticateUiOrAgent(req: Request, env: WorkerEnv): Promise<bool
 }
 
 app.get('/api/health', (c) => {
-  return c.json({ ok: true, service: 'remote-agy-control-plane', version: '2.0.0' });
+  return c.json({ ok: true, service: 'remote-agy-control-plane', version: '0.12.0' });
 });
 
 app.get('/api/auth/session', async (c) => {
@@ -316,7 +316,7 @@ app.post('/api/github/oauth/poll', async (c) => {
     headers: {
       Authorization: `Bearer ${tokenData.access_token}`,
       Accept: 'application/vnd.github+json',
-      'User-Agent': 'remote-agy/2.0.0',
+      'User-Agent': 'remote-agy/0.12.0',
     },
   });
   if (!userRes.ok) {
@@ -351,7 +351,7 @@ app.post('/api/github/oauth/complete', async (c) => {
     headers: {
       Authorization: `Bearer ${accessToken}`,
       Accept: 'application/vnd.github+json',
-      'User-Agent': 'remote-agy/2.0.0',
+      'User-Agent': 'remote-agy/0.12.0',
     },
   });
   if (!userRes.ok) {

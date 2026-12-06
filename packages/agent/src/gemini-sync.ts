@@ -354,6 +354,37 @@ try:
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 except Exception:
     pass
+
+# Rebuild agyhub_summaries_proto.pb / jetbox_summaries_proto.pb so language_server does not overwrite DB on restart
+if has_raw:
+    import os
+    sub_name = os.path.basename(os.path.dirname(dest_db))
+    proto_name = 'agyhub_summaries_proto.pb' if sub_name == 'antigravity' else ('jetbox_summaries_proto.pb' if sub_name == 'antigravity-cli' else '')
+    if proto_name:
+        def _varint(n):
+            out = bytearray()
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                if n:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    break
+            return bytes(out)
+        buf = bytearray()
+        for cid, raw in conn.execute("SELECT conversation_id, raw_summary FROM main.conversation_summaries WHERE raw_summary IS NOT NULL AND length(raw_summary) > 0").fetchall():
+            cid_b = cid.encode('utf-8')
+            raw_b = bytes(raw)
+            entry = b'\\x0a' + _varint(len(cid_b)) + cid_b + b'\\x12' + _varint(len(raw_b)) + raw_b
+            buf.extend(b'\\x0a' + _varint(len(entry)) + entry)
+        if buf:
+            proto_path = os.path.join(os.path.dirname(dest_db), proto_name)
+            tmp_proto = proto_path + '.tmp'
+            with open(tmp_proto, 'wb') as pf:
+                pf.write(buf)
+            os.replace(tmp_proto, proto_path)
+
 conn.close()
 `.trim();
 

@@ -233,7 +233,7 @@ print("SRV_BODY:", c3.execute("SELECT body FROM messages WHERE id=1").fetchone()
     await fs.mkdir(path.join(cliDir, 'conversations'), { recursive: true });
 
     const ideSummaries = path.join(ideDir, 'conversation_summaries.db');
-    const localIdeChat = path.join(ideDir, 'conversations', 'laptop-chat-1.db');
+    const localIdeChat = path.join(ideDir, 'conversations', 'client-chat-1.db');
 
     await runPy(
       `
@@ -241,13 +241,13 @@ import sqlite3, sys
 s_db, c_db = sys.argv[1], sys.argv[2]
 c1 = sqlite3.connect(s_db)
 c1.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, source TEXT, last_modified_time TEXT)")
-c1.execute("INSERT INTO conversation_summaries VALUES ('laptop-chat-1', 'Laptop Chrono Chat', 'p-chrono', '[\\"file:///home/soheil/Projects/chrono\\"]', 40, '', '2026-12-06 08:00:00')")
+c1.execute("INSERT INTO conversation_summaries VALUES ('client-chat-1', 'Client Chrono Chat', 'p-chrono', '[\\"file:///home/soheil/Projects/chrono\\"]', 40, '', '2026-12-06 08:00:00')")
 c1.commit()
 c1.close()
 
 c2 = sqlite3.connect(c_db)
 c2.execute("CREATE TABLE messages (id INT PRIMARY KEY, body TEXT)")
-c2.execute("INSERT INTO messages VALUES (1, 'laptop message')")
+c2.execute("INSERT INTO messages VALUES (1, 'client message')")
 c2.commit()
 c2.close()
 `,
@@ -266,10 +266,10 @@ c2.close()
 import sqlite3, sys
 ide_s, cli_s, cli_c, ide_c = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
-# Server IDE has stale untitled CLI-tagged entry for laptop-chat-1 with newer timestamp
+# Server IDE has stale untitled CLI-tagged entry for client-chat-1 with newer timestamp
 c1 = sqlite3.connect(ide_s)
 c1.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, source TEXT, last_modified_time TEXT)")
-c1.execute("INSERT INTO conversation_summaries VALUES ('laptop-chat-1', '', 'p-chrono', '[\\"file:///home/soheil/Projects/chrono\\"]', 40, 'CORTEX_TRAJECTORY_SOURCE_CLI', '2026-12-06 09:00:00')")
+c1.execute("INSERT INTO conversation_summaries VALUES ('client-chat-1', '', 'p-chrono', '[\\"file:///home/soheil/Projects/chrono\\"]', 40, 'CORTEX_TRAJECTORY_SOURCE_CLI', '2026-12-06 09:00:00')")
 c1.commit()
 c1.close()
 
@@ -288,14 +288,14 @@ c3.close()
 
 c4 = sqlite3.connect(ide_c)
 c4.execute("CREATE TABLE messages (id INT PRIMARY KEY, body TEXT)")
-c4.execute("INSERT INTO messages VALUES (1, 'laptop message')")
+c4.execute("INSERT INTO messages VALUES (1, 'client message')")
 c4.commit()
 c4.close()
 `,
         path.join(stageIde, 'conversation_summaries.db'),
         path.join(stageCli, 'conversation_summaries.db'),
         path.join(stageCli, 'conversations', 'vm-cli-chat-1.db'),
-        path.join(stageIde, 'conversations', 'laptop-chat-1.db')
+        path.join(stageIde, 'conversations', 'client-chat-1.db')
       );
     });
 
@@ -313,7 +313,7 @@ c1 = sqlite3.connect(ide_s)
 ide_rows = dict((r[0], (r[1], r[2])) for r in c1.execute("SELECT conversation_id, title, source FROM conversation_summaries").fetchall())
 c2 = sqlite3.connect(cli_s)
 cli_rows = dict((r[0], (r[1], r[2])) for r in c2.execute("SELECT conversation_id, title, source FROM conversation_summaries").fetchall())
-print("IDE_LAPTOP:", ide_rows.get('laptop-chat-1'))
+print("IDE_CLIENT:", ide_rows.get('client-chat-1'))
 print("IDE_VM:", ide_rows.get('vm-cli-chat-1'))
 print("CLI_VM:", cli_rows.get('vm-cli-chat-1'))
 print("IDE_VM_FILE_EXISTS:", os.path.isfile(ide_vm_db))
@@ -323,7 +323,7 @@ print("IDE_VM_FILE_EXISTS:", os.path.isfile(ide_vm_db))
       path.join(ideDir, 'conversations', 'vm-cli-chat-1.db')
     );
 
-    expect(out).toContain("IDE_LAPTOP: ('Laptop Chrono Chat', '')");
+    expect(out).toContain("IDE_CLIENT: ('Client Chrono Chat', '')");
     expect(out).toContain("IDE_VM: ('Sevenstyle Website Feature Comparison', '')");
     expect(out).toContain("CLI_VM: ('Sevenstyle Website Feature Comparison', '')");
     expect(out).toContain('IDE_VM_FILE_EXISTS: True');

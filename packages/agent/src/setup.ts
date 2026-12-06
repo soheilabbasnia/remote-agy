@@ -702,7 +702,7 @@ export async function runFullSetup(
 export function formatSetupSummaryBox(summary: SetupSummary): string {
   const lines = [
     '+----------------------------------------------------------------------+',
-    '| remote-agy v2.0.0 — Zero-Friction Setup Complete                     |',
+    '| remote-agy v0.12.0 — Zero-Friction Setup Complete                     |',
     '+----------------------------------------------------------------------+',
     `  Worker & Web Dashboard URL : ${summary.workerUrl}`,
     `  Admin Password             : ${summary.adminPassword}`,

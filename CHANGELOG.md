@@ -2,6 +2,26 @@
 
 All notable changes to `remote-agy` are documented in this file.
 
+## [0.12.0] - 2026-12-06
+
+### Added
+- **Bidirectional Antigravity IDE ↔ CLI Bridge (`bridgeIdeAndCli`)**: Synchronizes `conversations/`, `brain/`, and `conversation_summaries.db` bidirectionally between `~/.gemini/antigravity` (Desktop IDE) and `~/.gemini/antigravity-cli` (CLI / Web UI) so chats created on either Server or Client appear on both.
+- **Client → Server Sync Action**: Added explicit `Client → Server` sync button in the Overview dashboard alongside `Sync All`, `Server → Client`, and `Backup Server`.
+- **Protected Local Workspaces (`preserveWorkspaces`)**: Configurable via `~/.ragy/config.json` to skip Git/folder/.env overwrites and protect local conversation histories for active workspaces such as `remote-agy`.
+- **Per-Project Pull & Push Actions**: Added per-project `Push` and `Client Pull` controls in the Projects view.
+
+### Changed
+- **Unified `Client` Terminology**: Standardized UI labels, daemon logs, and tests to use `Client` instead of `Laptop`.
+- **Simplified Sync Flows**: Streamlined dashboard actions to `Sync All`, `Server → Client`, `Client → Server`, and `Backup Server` with automatic VM pull dispatch after Client push/sync.
+- **Persistent Staging Directory for Restic Restore**: `pullGeminiState` now restores into `~/.ragy/gemini-stage` with `GEMINI_SPECIFIC_EXCLUDES` (skipping `plugin_bin`, `plugin_data`, `log`, `crashes`, etc.) so incremental pulls only fetch changed files.
+
+### Fixed
+- **Staged Merge & Proto Summary Rebuild**: `pullGeminiState` no longer overwrites live `~/.gemini` SQLite databases or `agyhub_summaries_proto.pb` / `jetbox_summaries_proto.pb` in-place; it merges summaries safely (preserving non-empty titles, `source = ''`, and FTS5 index) and rebuilds the `.pb` summary cache so `language_server` does not clobber merged chats on restart.
+- **SQLite WAL Checkpointing**: Flushes `-wal` frames before backups and merges so in-flight Antigravity chats are preserved.
+- **VM Pull Routing & Path Resolution**: Fixed `pull` job routing to online VM agents and `vmPath` resolution on VM daemons.
+
+---
+
 ## [0.11.0] - 2026-12-06
 
 ### Added
@@ -27,13 +47,17 @@ All notable changes to `remote-agy` are documented in this file.
 - TypeScript monorepo architecture (`@remote-agy/core`, `@remote-agy/worker`, `@remote-agy/agent`, `@remote-agy/web`) with Cloudflare Worker + Durable Objects control plane, WebSocket real-time console, and Restic S3/Backblaze B2 encrypted backups.
 - Integrated `open-antigravity-patcher` with automatic check on every VM provision/start.
 
-## [0.9.0 - 0.9.2]
+---
+
+## [0.9.0 - 0.9.2] - 2026-12-05
 
 ### Added
 - Bridged Antigravity IDE conversations & brain between `~/.gemini/antigravity` and `~/.gemini/antigravity-cli`, included in `gemini-state.tar.gz`.
 - One-click VM login and `tmux` session management.
 
-## [0.1.0 - 0.8.9]
+---
+
+## [0.1.0 - 0.8.9] - 2026-12-04
 
 ### Added
 - Initial Freestyle Cloud VM provisioning, fast-start, Git-first & folder sync, multi-account Antigravity profile switching, and encrypted `.env` vault.

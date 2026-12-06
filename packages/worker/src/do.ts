@@ -567,7 +567,7 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
     if (!targetDevice) {
       const hint = vmTargeted.has(params.jobType)
         ? 'No online VM agent connected for this VM-targeted operation.'
-        : 'No online agent connected. Start `ragy daemon start` on your laptop or VM.';
+        : 'No online agent connected. Start `ragy daemon start` on your client or VM.';
       return {
         ok: false,
         error: hint,

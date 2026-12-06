@@ -113,7 +113,7 @@ export function OverviewView({
               borderColor: 'var(--btn-sec-border)',
             }}
           >
-            Server → Laptop
+            Server → Client
           </button>
 
           <button
@@ -129,7 +129,7 @@ export function OverviewView({
               borderColor: 'var(--btn-sec-border)',
             }}
           >
-            Laptop → Server
+            Client → Server
           </button>
 
           <button

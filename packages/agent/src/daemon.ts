@@ -185,7 +185,7 @@ export class RagyDaemon {
         os: os.platform(),
         arch: os.arch(),
         activeAccount,
-        version: '2.0.0',
+        version: '0.12.0',
       });
 
       if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
@@ -526,7 +526,7 @@ export class RagyDaemon {
                 onLine('system', '[gemini] Skipping ~/.gemini Restic snapshot (no storage bucket configured yet).');
               } else if (identity?.role === 'client') {
                 if (direction === 'pull' || direction === 'sync') {
-                  onLine('system', '[gemini] Pulling & merging Antigravity memory & chats onto Laptop...');
+                  onLine('system', '[gemini] Pulling & merging Antigravity memory & chats onto Client...');
                   await pullGeminiState({
                     bucket: getPrimaryBucket(),
                     resticPassword: resticPass,
@@ -536,7 +536,7 @@ export class RagyDaemon {
                     signal: controller.signal,
                   });
                 } else {
-                  onLine('system', '[gemini] Pushing Laptop Antigravity memory & chats for Server merge...');
+                  onLine('system', '[gemini] Pushing Client Antigravity memory & chats for Server merge...');
                   await pushGeminiState({
                     bucket: getPrimaryBucket(),
                     resticPassword: resticPass,

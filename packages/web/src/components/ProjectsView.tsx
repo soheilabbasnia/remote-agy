@@ -502,7 +502,7 @@ export function ProjectsView({
                         borderColor: 'var(--btn-sec-border)',
                         color: 'var(--btn-sec-text)',
                       }}
-                      title="Pull latest changes onto Laptop"
+                      title="Pull latest changes onto Client"
                     >
                       Pull
                     </button>

@@ -92,7 +92,7 @@ describe('ragy setup zero-friction flow', () => {
 
     const repoRoot = path.resolve(import.meta.dirname, '..', '..', '..', '..');
     const summary = await runFullSetup(
-      { name: 'test-laptop', json: true },
+      { name: 'test-client', json: true },
       {
         repoRoot,
         entryScriptPath: path.join(repoRoot, 'packages', 'agent', 'dist', 'cli.js'),
@@ -124,7 +124,7 @@ describe('ragy setup zero-friction flow', () => {
 
     const savedDev = await readDeviceIdentity();
     expect(savedDev?.deviceToken).toBe('ragy_dev_tok_999');
-    expect(savedDev?.deviceName).toBe('test-laptop');
+    expect(savedDev?.deviceName).toBe('test-client');
 
     const webBuildIdx = commands.findIndex((c) => c.cmd === 'npm' && c.args[1] === 'build');
     const deployIdx = commands.findIndex((c) => c.cmd === 'npx' && c.args[0] === 'wrangler' && c.args[1] === 'deploy');
