@@ -35,6 +35,7 @@ export async function pullGeminiState(params: {
   resticPassword: string;
   snapshotId?: string;
   dryRun?: boolean;
+  preserveWorkspaces?: string[];
   onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void;
   signal?: AbortSignal;
 }): Promise<void> {
@@ -44,16 +45,146 @@ export async function pullGeminiState(params: {
     return;
   }
   await fs.mkdir(geminiDir, { recursive: true });
-  await resticRestore({
-    bucket: params.bucket,
-    resticPassword: params.resticPassword,
-    snapshotId: params.snapshotId,
-    targetDir: geminiDir,
-    tags: ['gemini-state'],
-    onLine: params.onLine,
-    signal: params.signal,
-  });
+
+  const preserveList = params.preserveWorkspaces?.filter(Boolean) ?? [];
+  const preserveDir =
+    preserveList.length > 0 ? await snapshotLocalWorkspaces(geminiDir, preserveList, params.onLine) : undefined;
+
+  try {
+    await resticRestore({
+      bucket: params.bucket,
+      resticPassword: params.resticPassword,
+      snapshotId: params.snapshotId,
+      targetDir: geminiDir,
+      tags: ['gemini-state'],
+      onLine: params.onLine,
+      signal: params.signal,
+    });
+  } finally {
+    if (preserveDir) {
+      await restoreLocalWorkspaces(geminiDir, preserveDir, preserveList, params.onLine);
+    }
+  }
   await bridgeIdeToCli(params.onLine);
+}
+
+async function snapshotLocalWorkspaces(
+  geminiDir: string,
+  workspaces: string[],
+  onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void
+): Promise<string | undefined> {
+  try {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ragy-preserve-'));
+    const lessonsSrc = path.join(geminiDir, 'lessons-learned.md');
+    await fs.copyFile(lessonsSrc, path.join(tmpDir, 'lessons-learned.md')).catch(() => {});
+
+    const patterns = workspaces.map((w) => w.replace(/[^a-zA-Z0-9._-]/g, ''));
+    let totalPreserved = 0;
+
+    for (const sub of ['antigravity', 'antigravity-cli']) {
+      const subDir = path.join(geminiDir, sub);
+      const dbPath = path.join(subDir, 'conversation_summaries.db');
+      try {
+        await fs.access(dbPath);
+      } catch {
+        continue;
+      }
+      const subTmp = path.join(tmpDir, sub);
+      await fs.mkdir(path.join(subTmp, 'conversations'), { recursive: true });
+      await fs.mkdir(path.join(subTmp, 'brain'), { recursive: true });
+      await fs.copyFile(dbPath, path.join(subTmp, 'conversation_summaries.db'));
+
+      const pyQuery = `
+import sqlite3, sys
+db_path = sys.argv[1]
+pats = sys.argv[2:]
+conn = sqlite3.connect(db_path)
+cur = conn.cursor()
+cond = " OR ".join(["workspace_uris LIKE ? OR project_id LIKE ?" for _ in pats])
+args = []
+for p in pats:
+    args.extend([f"%{p}%", f"%{p}%"])
+rows = cur.execute(f"SELECT conversation_id FROM conversation_summaries WHERE {cond}", args).fetchall()
+for (cid,) in rows:
+    print(cid)
+`;
+      const res = await execCmd('python3', ['-c', pyQuery, dbPath, ...patterns]);
+      if (res.exitCode === 0) {
+        const cids = res.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
+        for (const cid of cids) {
+          await fs.copyFile(
+            path.join(subDir, 'conversations', `${cid}.pb`),
+            path.join(subTmp, 'conversations', `${cid}.pb`)
+          ).catch(() => {});
+          await fs.cp(
+            path.join(subDir, 'brain', cid),
+            path.join(subTmp, 'brain', cid),
+            { recursive: true, force: true }
+          ).catch(() => {});
+          totalPreserved++;
+        }
+      }
+    }
+
+    if (totalPreserved > 0) {
+      onLine?.('system', `[gemini] Preserving ${totalPreserved} local conversation(s) for [${workspaces.join(', ')}]...`);
+    }
+    return tmpDir;
+  } catch {
+    return undefined;
+  }
+}
+
+async function restoreLocalWorkspaces(
+  geminiDir: string,
+  tmpDir: string,
+  workspaces: string[],
+  onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void
+): Promise<void> {
+  try {
+    await fs.copyFile(path.join(tmpDir, 'lessons-learned.md'), path.join(geminiDir, 'lessons-learned.md')).catch(() => {});
+    const patterns = workspaces.map((w) => w.replace(/[^a-zA-Z0-9._-]/g, ''));
+
+    for (const sub of ['antigravity', 'antigravity-cli']) {
+      const subDir = path.join(geminiDir, sub);
+      const subTmp = path.join(tmpDir, sub);
+      const tmpDb = path.join(subTmp, 'conversation_summaries.db');
+      try {
+        await fs.access(tmpDb);
+      } catch {
+        continue;
+      }
+
+      await fs.mkdir(path.join(subDir, 'conversations'), { recursive: true });
+      await fs.mkdir(path.join(subDir, 'brain'), { recursive: true });
+      await fs.cp(path.join(subTmp, 'conversations'), path.join(subDir, 'conversations'), { recursive: true, force: true }).catch(() => {});
+      await fs.cp(path.join(subTmp, 'brain'), path.join(subDir, 'brain'), { recursive: true, force: true }).catch(() => {});
+
+      const destDb = path.join(subDir, 'conversation_summaries.db');
+      try {
+        await fs.access(destDb);
+        const pyMerge = `
+import sqlite3, sys
+dest_db, src_db = sys.argv[1], sys.argv[2]
+pats = sys.argv[3:]
+conn = sqlite3.connect(dest_db)
+conn.execute("ATTACH DATABASE ? AS src", (src_db,))
+cond = " OR ".join(["workspace_uris LIKE ? OR project_id LIKE ?" for _ in pats])
+args = []
+for p in pats:
+    args.extend([f"%{p}%", f"%{p}%"])
+conn.execute(f"INSERT OR REPLACE INTO main.conversation_summaries SELECT * FROM src.conversation_summaries WHERE {cond}", args)
+conn.commit()
+`;
+        await execCmd('python3', ['-c', pyMerge, destDb, tmpDb, ...patterns]);
+      } catch {
+        await fs.copyFile(tmpDb, destDb).catch(() => {});
+      }
+    }
+    onLine?.('system', `[gemini] Restored preserved local memory & chats for [${workspaces.join(', ')}].`);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 /**
