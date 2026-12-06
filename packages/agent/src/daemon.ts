@@ -525,7 +525,7 @@ export class RagyDaemon {
                     bucket: getPrimaryBucket(),
                     resticPassword: resticPass,
                     dryRun: msg.dryRun,
-                    preserveWorkspaces: ['remote-agy'],
+                    preserveWorkspaces: cfg.preserveWorkspaces,
                     onLine,
                     signal: controller.signal,
                   });
@@ -540,7 +540,7 @@ export class RagyDaemon {
                     bucket: getPrimaryBucket(),
                     resticPassword: resticPass,
                     dryRun: msg.dryRun,
-                    preserveWorkspaces: ['remote-agy'],
+                    preserveWorkspaces: cfg.preserveWorkspaces,
                     onLine,
                     signal: controller.signal,
                   });
@@ -640,7 +640,7 @@ export class RagyDaemon {
               resticPassword: resticPass,
               snapshotId: msg.targetId,
               dryRun: msg.dryRun,
-              preserveWorkspaces: identity?.role === 'client' ? ['remote-agy'] : undefined,
+              preserveWorkspaces: cfg.preserveWorkspaces,
               onLine,
               signal: controller.signal,
             });

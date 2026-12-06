@@ -297,6 +297,7 @@ export const LocalConfigSchema = z.object({
   freestyleApiKey: z.string().optional(),
   defaultVmSlug: SlugSchema.optional(),
   largeFileThresholdMB: z.number().int().min(1).default(100),
+  preserveWorkspaces: z.array(z.string()).optional(),
   cachedProjects: z.array(ProjectSchema).default([]),
   cachedBuckets: z.array(R2BucketCredentialsSchema).default([]),
   cachedVms: z.array(VmRecordSchema).default([]),
