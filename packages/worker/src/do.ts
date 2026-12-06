@@ -791,6 +791,7 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
                     targetId: job.targetId,
                     deviceId: onlineVm.id,
                     dryRun: job.dryRun,
+                    extraParams: { includeGemini: false },
                   });
                 }
               }

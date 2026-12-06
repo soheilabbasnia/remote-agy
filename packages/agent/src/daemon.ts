@@ -513,18 +513,38 @@ export class RagyDaemon {
             }
 
             if (!msg.targetId) {
+              const includeGemini = msg.params?.includeGemini;
               if (buckets.length === 0) {
-                onLine('system', '[gemini] Skipping ~/.gemini Restic snapshot (no R2 bucket configured yet).');
+                onLine('system', '[gemini] Skipping ~/.gemini Restic snapshot (no storage bucket configured yet).');
+              } else if (identity?.role === 'client') {
+                // Server (VM) is the source of truth for Antigravity memory & chats:
+                // client pulls ~/.gemini on sync_all/pull and never overwrites it on regular push.
+                if (direction === 'pull' || direction === 'sync') {
+                  onLine('system', '[gemini] Pulling Antigravity memory & chats from Server snapshot onto Laptop...');
+                  await pullGeminiState({
+                    bucket: getPrimaryBucket(),
+                    resticPassword: resticPass,
+                    dryRun: msg.dryRun,
+                    onLine,
+                    signal: controller.signal,
+                  });
+                } else {
+                  onLine('system', '[gemini] Skipping ~/.gemini push from Laptop (VM is source of truth).');
+                }
               } else if (direction === 'pull') {
-                await pullGeminiState({
-                  bucket: getPrimaryBucket(),
-                  resticPassword: resticPass,
-                  dryRun: msg.dryRun,
-                  onLine,
-                  signal: controller.signal,
-                });
-                if (!msg.dryRun && identity?.role === 'vm') {
-                  await restartAgyTmux(onLine);
+                if (includeGemini === false) {
+                  onLine('system', '[gemini] Keeping VM ~/.gemini intact (Server is source of truth).');
+                } else {
+                  await pullGeminiState({
+                    bucket: getPrimaryBucket(),
+                    resticPassword: resticPass,
+                    dryRun: msg.dryRun,
+                    onLine,
+                    signal: controller.signal,
+                  });
+                  if (!msg.dryRun && identity?.role === 'vm') {
+                    await restartAgyTmux(onLine);
+                  }
                 }
               } else {
                 await pushGeminiState({
