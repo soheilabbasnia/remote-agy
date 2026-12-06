@@ -18,6 +18,13 @@ export async function pushGeminiState(params: {
 }): Promise<void> {
   const geminiDir = getGeminiDir();
   await fs.mkdir(geminiDir, { recursive: true });
+  if (!params.dryRun) {
+    // Flush SQLite WAL frames into main .db files before restic backup (which excludes *.db-wal/*.db-shm).
+    await checkpointGeminiSqliteDbs(geminiDir);
+    // Keep IDE and CLI conversation stores aligned before pushing so both Desktop and Web/CLI see all chats.
+    await bridgeIdeAndCli(params.onLine);
+    await checkpointGeminiSqliteDbs(geminiDir);
+  }
   await resticBackup({
     bucket: params.bucket,
     resticPassword: params.resticPassword,
@@ -45,60 +52,86 @@ export async function pullGeminiState(params: {
     return;
   }
   await fs.mkdir(geminiDir, { recursive: true });
+  await checkpointGeminiSqliteDbs(geminiDir);
 
   const preserveList = params.preserveWorkspaces?.filter(Boolean) ?? [];
-  const preserveDir = await snapshotLocalWorkspaces(geminiDir, preserveList, params.onLine);
+  const stageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ragy-gemini-stage-'));
 
   try {
     await resticRestore({
       bucket: params.bucket,
       resticPassword: params.resticPassword,
       snapshotId: params.snapshotId,
-      targetDir: geminiDir,
+      targetDir: stageDir,
       tags: ['gemini-state'],
       onLine: params.onLine,
       signal: params.signal,
     });
+    await cleanStaleWalFiles(stageDir);
+    await mergeStagedGeminiIntoLocal(geminiDir, stageDir, preserveList, params.onLine);
   } finally {
-    if (preserveDir) {
-      await restoreLocalWorkspaces(geminiDir, preserveDir, preserveList, params.onLine);
-    }
+    await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
   }
-  await bridgeIdeToCli(params.onLine);
+
+  await bridgeIdeAndCli(params.onLine);
+  await checkpointGeminiSqliteDbs(geminiDir);
 }
 
-async function snapshotLocalWorkspaces(
-  geminiDir: string,
-  workspaces: string[],
-  onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void
-): Promise<string | undefined> {
-  try {
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ragy-preserve-'));
-    const lessonsSrc = path.join(geminiDir, 'lessons-learned.md');
-    await fs.copyFile(lessonsSrc, path.join(tmpDir, 'lessons-learned.md')).catch(() => {});
+async function checkpointGeminiSqliteDbs(geminiDir: string): Promise<void> {
+  const pyCheckpoint = `
+import glob, os, sqlite3, sys
+gemini_dir = sys.argv[1]
+for sub in ('antigravity', 'antigravity-cli'):
+    sub_dir = os.path.join(gemini_dir, sub)
+    candidates = [os.path.join(sub_dir, 'conversation_summaries.db')]
+    candidates.extend(glob.glob(os.path.join(sub_dir, 'conversations', '*.db')))
+    for db_path in candidates:
+        if os.path.isfile(db_path) and os.path.isfile(db_path + '-wal'):
+            try:
+                conn = sqlite3.connect(db_path, timeout=2.0)
+                conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                conn.close()
+            except Exception:
+                pass
+`.trim();
+  await execCmd('python3', ['-c', pyCheckpoint, geminiDir]).catch(() => {});
+}
 
-    const patterns = workspaces.map((w) => w.replace(/[^a-zA-Z0-9._-]/g, ''));
-    let totalPreserved = 0;
-
-    for (const sub of ['antigravity', 'antigravity-cli']) {
-      const subDir = path.join(geminiDir, sub);
-      const dbPath = path.join(subDir, 'conversation_summaries.db');
-      try {
-        await fs.access(dbPath);
-      } catch {
-        continue;
+async function cleanStaleWalFiles(rootDir: string): Promise<void> {
+  for (const sub of ['antigravity', 'antigravity-cli']) {
+    const subDir = path.join(rootDir, sub);
+    await fs.rm(path.join(subDir, 'conversation_summaries.db-wal'), { force: true }).catch(() => {});
+    await fs.rm(path.join(subDir, 'conversation_summaries.db-shm'), { force: true }).catch(() => {});
+    const convDir = path.join(subDir, 'conversations');
+    try {
+      const entries = await fs.readdir(convDir);
+      for (const name of entries) {
+        if (name.endsWith('.db-wal') || name.endsWith('.db-shm')) {
+          await fs.rm(path.join(convDir, name), { force: true }).catch(() => {});
+        }
       }
-      const subTmp = path.join(tmpDir, sub);
-      await fs.mkdir(path.join(subTmp, 'conversations'), { recursive: true });
-      await fs.mkdir(path.join(subTmp, 'brain'), { recursive: true });
-      await fs.copyFile(dbPath, path.join(subTmp, 'conversation_summaries.db'));
+    } catch {
+      // conversations dir may not exist
+    }
+  }
+}
 
-      if (patterns.length > 0) {
-        const pyQuery = `
+async function getProtectedConversationIds(
+  dbPath: string,
+  patterns: string[]
+): Promise<Set<string>> {
+  const result = new Set<string>();
+  if (patterns.length === 0) return result;
+  try {
+    await fs.access(dbPath);
+  } catch {
+    return result;
+  }
+  const pyQuery = `
 import sqlite3, sys
 db_path = sys.argv[1]
 pats = sys.argv[2:]
-conn = sqlite3.connect(db_path)
+conn = sqlite3.connect(db_path, timeout=2.0)
 cur = conn.cursor()
 cond = " OR ".join(["workspace_uris LIKE ? OR project_id LIKE ?" for _ in pats])
 args = []
@@ -107,149 +140,371 @@ for p in pats:
 rows = cur.execute(f"SELECT conversation_id FROM conversation_summaries WHERE {cond}", args).fetchall()
 for (cid,) in rows:
     print(cid)
-`;
-        const res = await execCmd('python3', ['-c', pyQuery, dbPath, ...patterns]);
-        if (res.exitCode === 0) {
-          const cids = res.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
-          for (const cid of cids) {
-            await fs.copyFile(
-              path.join(subDir, 'conversations', `${cid}.pb`),
-              path.join(subTmp, 'conversations', `${cid}.pb`)
-            ).catch(() => {});
-            await fs.cp(
-              path.join(subDir, 'brain', cid),
-              path.join(subTmp, 'brain', cid),
-              { recursive: true, force: true }
-            ).catch(() => {});
-            totalPreserved++;
-          }
-        }
-      }
+conn.close()
+`.trim();
+  const res = await execCmd('python3', ['-c', pyQuery, dbPath, ...patterns]).catch(() => ({ exitCode: 1, stdout: '' }));
+  if (res.exitCode === 0) {
+    for (const line of res.stdout.split('\n')) {
+      const trimmed = line.trim();
+      if (trimmed) result.add(trimmed);
     }
-
-    if (totalPreserved > 0) {
-      onLine?.('system', `[gemini] Preserving ${totalPreserved} local conversation(s) for [${workspaces.join(', ')}]...`);
-    }
-    return tmpDir;
-  } catch {
-    return undefined;
   }
+  return result;
 }
 
-async function restoreLocalWorkspaces(
-  geminiDir: string,
-  tmpDir: string,
-  workspaces: string[],
-  onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void
-): Promise<void> {
+async function mergeConversationFiles(
+  srcConvDir: string,
+  destConvDir: string,
+  protectedIds: Set<string> = new Set()
+): Promise<number> {
+  let copiedOrUpdated = 0;
   try {
-    await fs.copyFile(path.join(tmpDir, 'lessons-learned.md'), path.join(geminiDir, 'lessons-learned.md')).catch(() => {});
-    const patterns = workspaces.map((w) => w.replace(/[^a-zA-Z0-9._-]/g, ''));
+    await fs.access(srcConvDir);
+  } catch {
+    return 0;
+  }
+  await fs.mkdir(destConvDir, { recursive: true });
+  const entries = await fs.readdir(srcConvDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    if (entry.name.endsWith('.db-wal') || entry.name.endsWith('.db-shm')) continue;
+    const cid = entry.name.replace(/\.(db|pb)$/, '');
+    const srcFile = path.join(srcConvDir, entry.name);
+    const destFile = path.join(destConvDir, entry.name);
 
-    for (const sub of ['antigravity', 'antigravity-cli']) {
-      const subDir = path.join(geminiDir, sub);
-      const subTmp = path.join(tmpDir, sub);
-      const tmpDb = path.join(subTmp, 'conversation_summaries.db');
-      try {
-        await fs.access(tmpDb);
-      } catch {
+    try {
+      const destStat = await fs.stat(destFile);
+      if (protectedIds.has(cid)) {
         continue;
       }
-
-      await fs.mkdir(path.join(subDir, 'conversations'), { recursive: true });
-      await fs.mkdir(path.join(subDir, 'brain'), { recursive: true });
-      await fs.cp(path.join(subTmp, 'conversations'), path.join(subDir, 'conversations'), { recursive: true, force: true }).catch(() => {});
-      await fs.cp(path.join(subTmp, 'brain'), path.join(subDir, 'brain'), { recursive: true, force: true }).catch(() => {});
-
-      const destDb = path.join(subDir, 'conversation_summaries.db');
-      try {
-        await fs.access(destDb);
-        const pyMerge = `
-import sqlite3, sys
-dest_db, src_db = sys.argv[1], sys.argv[2]
-pats = sys.argv[3:]
-conn = sqlite3.connect(dest_db)
-conn.execute("ATTACH DATABASE ? AS src", (src_db,))
-# 1. Merge any local-only conversations that are missing from the restored snapshot
-conn.execute("INSERT OR IGNORE INTO main.conversation_summaries SELECT * FROM src.conversation_summaries")
-# 2. If local conversation has a newer last_modified_time, keep the newer local version
-conn.execute("""
-  INSERT OR REPLACE INTO main.conversation_summaries
-  SELECT s.* FROM src.conversation_summaries s
-  JOIN main.conversation_summaries m ON s.conversation_id = m.conversation_id
-  WHERE s.last_modified_time > m.last_modified_time
-""")
-# 3. Always preserve explicitly protected local workspaces (e.g. remote-agy)
-if pats:
-  cond = " OR ".join(["workspace_uris LIKE ? OR project_id LIKE ?" for _ in pats])
-  args = []
-  for p in pats:
-      args.extend([f"%{p}%", f"%{p}%"])
-  conn.execute(f"INSERT OR REPLACE INTO main.conversation_summaries SELECT * FROM src.conversation_summaries WHERE {cond}", args)
-conn.commit()
-`;
-        await execCmd('python3', ['-c', pyMerge, destDb, tmpDb, ...patterns]);
-      } catch {
-        await fs.copyFile(tmpDb, destDb).catch(() => {});
+      const srcStat = await fs.stat(srcFile);
+      // Keep whichever version is newer (or significantly larger if timestamps are close).
+      const srcIsNewer = srcStat.mtimeMs > destStat.mtimeMs + 2000;
+      const sameTimeBigger = Math.abs(srcStat.mtimeMs - destStat.mtimeMs) <= 2000 && srcStat.size > destStat.size;
+      if (srcIsNewer || sameTimeBigger) {
+        await fs.copyFile(srcFile, destFile);
+        copiedOrUpdated++;
       }
+    } catch {
+      await fs.copyFile(srcFile, destFile);
+      copiedOrUpdated++;
     }
-    onLine?.(
-      'system',
-      patterns.length > 0
-        ? `[gemini] Merged memory & chats (and preserved [${workspaces.join(', ')}]).`
-        : '[gemini] Merged local & server memory and chats.'
-    );
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
+  return copiedOrUpdated;
+}
+
+async function mergeBrainDirs(srcBrainDir: string, destBrainDir: string): Promise<void> {
+  try {
+    await fs.access(srcBrainDir);
+  } catch {
+    return;
+  }
+  await fs.mkdir(destBrainDir, { recursive: true });
+  await fs.cp(srcBrainDir, destBrainDir, { recursive: true, force: false, errorOnExist: false }).catch(() => {});
 }
 
 /**
- * IDE-to-CLI bridge:
- * Copies non-conflicting conversations/, brain/, and clean conversation_summaries.db
- * (removing stale -wal/-shm) from ~/.gemini/antigravity/ to ~/.gemini/antigravity-cli/.
+ * Merges `srcDb` into `destDb` in-place while preserving:
+ * - all local-only and server-only conversations
+ * - non-empty `title` (never overwritten by '')
+ * - empty `source` (never overwritten by 'CORTEX_TRAJECTORY_SOURCE_CLI')
+ * - protected local workspaces (`preservePatterns`)
  */
-export async function bridgeIdeToCli(
+async function mergeSummaryDbs(
+  destDb: string,
+  srcDb: string,
+  opts: { preservePatterns?: string[]; clearCliSourceWhenTitled?: boolean } = {}
+): Promise<void> {
+  try {
+    await fs.access(srcDb);
+  } catch {
+    return;
+  }
+  try {
+    await fs.access(destDb);
+  } catch {
+    await fs.mkdir(path.dirname(destDb), { recursive: true });
+    await fs.copyFile(srcDb, destDb);
+    return;
+  }
+
+  const patterns = opts.preservePatterns ?? [];
+  const clearCliSource = opts.clearCliSourceWhenTitled ? '1' : '0';
+
+  const pyMerge = `
+import sqlite3, sys
+
+dest_db, src_db, clear_cli = sys.argv[1], sys.argv[2], sys.argv[3] == '1'
+pats = sys.argv[4:]
+
+conn = sqlite3.connect(dest_db, timeout=5.0)
+conn.execute("ATTACH DATABASE ? AS src", (src_db,))
+
+main_cols = [r[1] for r in conn.execute("PRAGMA main.table_info(conversation_summaries)").fetchall()]
+src_cols = [r[1] for r in conn.execute("PRAGMA src.table_info(conversation_summaries)").fetchall()]
+common_cols = [c for c in main_cols if c in src_cols]
+if not common_cols or 'conversation_id' not in common_cols:
+    conn.close()
+    sys.exit(0)
+
+col_list = ", ".join(common_cols)
+
+# 1. Insert any conversations present in src that do not exist in main
+conn.execute(f"INSERT OR IGNORE INTO main.conversation_summaries ({col_list}) SELECT {col_list} FROM src.conversation_summaries")
+
+# 2. Build protected set from main so local protected workspaces are not overwritten by older src rows
+protected_ids = set()
+if pats:
+    cond = " OR ".join(["workspace_uris LIKE ? OR project_id LIKE ?" for _ in pats])
+    args = []
+    for p in pats:
+        args.extend([f"%{p}%", f"%{p}%"])
+    for (cid,) in conn.execute(f"SELECT conversation_id FROM main.conversation_summaries WHERE {cond}", args).fetchall():
+        protected_ids.add(cid)
+
+has_title = 'title' in common_cols
+has_source = 'source' in common_cols
+has_lmt = 'last_modified_time' in common_cols
+has_steps = 'step_count' in common_cols
+has_raw = 'raw_summary' in common_cols
+has_ws = 'workspace_uris' in common_cols
+
+main_rows = {
+    r[0]: dict(zip(common_cols, r))
+    for r in conn.execute(f"SELECT {col_list} FROM main.conversation_summaries").fetchall()
+}
+src_rows = {
+    r[0]: dict(zip(common_cols, r))
+    for r in conn.execute(f"SELECT {col_list} FROM src.conversation_summaries").fetchall()
+}
+
+for cid, s in src_rows.items():
+    m = main_rows.get(cid)
+    if not m:
+        continue
+
+    m_title = (m.get('title') or '').strip() if has_title else ''
+    s_title = (s.get('title') or '').strip() if has_title else ''
+    m_lmt = str(m.get('last_modified_time') or '') if has_lmt else ''
+    s_lmt = str(s.get('last_modified_time') or '') if has_lmt else ''
+    m_steps = int(m.get('step_count') or 0) if has_steps else 0
+    s_steps = int(s.get('step_count') or 0) if has_steps else 0
+
+    if cid in protected_ids:
+        # Still backfill missing title/raw_summary if local protected row lost its title
+        if has_title and not m_title and s_title:
+            updates = ["title = ?"]
+            params = [s['title']]
+            if has_raw and s.get('raw_summary'):
+                updates.append("raw_summary = ?")
+                params.append(s['raw_summary'])
+            if has_source and (m.get('source') or '') == 'CORTEX_TRAJECTORY_SOURCE_CLI' and (s.get('source') or '') == '':
+                updates.append("source = ''")
+            params.append(cid)
+            conn.execute(f"UPDATE main.conversation_summaries SET {', '.join(updates)} WHERE conversation_id = ?", params)
+        continue
+
+    src_newer = s_lmt > m_lmt or (s_lmt == m_lmt and s_steps > m_steps)
+    if src_newer:
+        merged = dict(s)
+        # Never clobber a non-empty title with an empty one
+        if has_title and not s_title and m_title:
+            merged['title'] = m['title']
+            if has_raw and m.get('raw_summary'):
+                merged['raw_summary'] = m['raw_summary']
+        # Never clobber source='' with CORTEX_TRAJECTORY_SOURCE_CLI
+        if has_source and (m.get('source') or '') == '' and (s.get('source') or '') == 'CORTEX_TRAJECTORY_SOURCE_CLI':
+            merged['source'] = ''
+        if has_ws and not (s.get('workspace_uris') or '').strip() and (m.get('workspace_uris') or '').strip():
+            merged['workspace_uris'] = m['workspace_uris']
+        set_clause = ", ".join([f"{c} = ?" for c in common_cols if c != 'conversation_id'])
+        vals = [merged[c] for c in common_cols if c != 'conversation_id'] + [cid]
+        conn.execute(f"UPDATE main.conversation_summaries SET {set_clause} WHERE conversation_id = ?", vals)
+    else:
+        # Even if main is newer, backfill title/source/workspace_uris if main is missing them
+        updates = []
+        params = []
+        if has_title and not m_title and s_title:
+            updates.append("title = ?")
+            params.append(s['title'])
+            if has_raw and s.get('raw_summary'):
+                updates.append("raw_summary = ?")
+                params.append(s['raw_summary'])
+        if has_source and (m.get('source') or '') == 'CORTEX_TRAJECTORY_SOURCE_CLI' and (s.get('source') or '') == '':
+            updates.append("source = ''")
+        if has_ws and not (m.get('workspace_uris') or '').strip() and (s.get('workspace_uris') or '').strip():
+            updates.append("workspace_uris = ?")
+            params.append(s['workspace_uris'])
+        if updates:
+            params.append(cid)
+            conn.execute(f"UPDATE main.conversation_summaries SET {', '.join(updates)} WHERE conversation_id = ?", params)
+
+if clear_cli and has_title and has_source:
+    conn.execute("UPDATE main.conversation_summaries SET source = '' WHERE title != '' AND source = 'CORTEX_TRAJECTORY_SOURCE_CLI'")
+
+# Keep FTS index in sync if present
+has_fts = conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='conversations_fts'").fetchone()
+if has_fts:
+    try:
+        conn.execute("INSERT INTO main.conversations_fts(conversations_fts) VALUES('rebuild')")
+    except Exception:
+        pass
+
+conn.commit()
+try:
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+except Exception:
+    pass
+conn.close()
+`.trim();
+
+  await execCmd('python3', ['-c', pyMerge, destDb, srcDb, clearCliSource, ...patterns]);
+}
+
+async function mergeStagedGeminiIntoLocal(
+  geminiDir: string,
+  stageDir: string,
+  workspaces: string[],
+  onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void
+): Promise<void> {
+  const patterns = workspaces.map((w) => w.replace(/[^a-zA-Z0-9._-]/g, ''));
+
+  // Copy non-chat top-level files/dirs from stageDir (skills, mcp, settings, etc.) without clobbering
+  // live conversation stores or lessons-learned.md.
+  const skipTopEntries = new Set(['antigravity', 'antigravity-cli', 'lessons-learned.md']);
+  try {
+    const topEntries = await fs.readdir(stageDir, { withFileTypes: true });
+    for (const entry of topEntries) {
+      if (skipTopEntries.has(entry.name)) continue;
+      const src = path.join(stageDir, entry.name);
+      const dest = path.join(geminiDir, entry.name);
+      await fs.cp(src, dest, { recursive: true, force: true }).catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+
+  // Copy lessons-learned.md only if local does not exist
+  const stagedLessons = path.join(stageDir, 'lessons-learned.md');
+  const localLessons = path.join(geminiDir, 'lessons-learned.md');
+  try {
+    await fs.access(localLessons);
+  } catch {
+    await fs.copyFile(stagedLessons, localLessons).catch(() => {});
+  }
+
+  for (const sub of ['antigravity', 'antigravity-cli']) {
+    const stageSub = path.join(stageDir, sub);
+    const localSub = path.join(geminiDir, sub);
+    try {
+      await fs.access(stageSub);
+    } catch {
+      continue;
+    }
+    await fs.mkdir(localSub, { recursive: true });
+
+    // Copy auxiliary files (e.g. mcp, settings, chapter_titles) without clobbering live DBs/proto caches
+    const skipSubEntries = new Set([
+      'conversations',
+      'brain',
+      'conversation_summaries.db',
+      'conversation_summaries.db-wal',
+      'conversation_summaries.db-shm',
+      'agyhub_summaries_proto.pb',
+      'jetbox_summaries_proto.pb',
+    ]);
+    const subEntries = await fs.readdir(stageSub, { withFileTypes: true }).catch(() => []);
+    for (const entry of subEntries) {
+      if (skipSubEntries.has(entry.name)) continue;
+      await fs.cp(path.join(stageSub, entry.name), path.join(localSub, entry.name), {
+        recursive: true,
+        force: true,
+      }).catch(() => {});
+    }
+
+    // Only seed proto summary cache if local doesn't have one yet
+    for (const protoName of ['agyhub_summaries_proto.pb', 'jetbox_summaries_proto.pb']) {
+      const stagedProto = path.join(stageSub, protoName);
+      const localProto = path.join(localSub, protoName);
+      try {
+        await fs.access(stagedProto);
+        await fs.access(localProto).catch(async () => {
+          await fs.copyFile(stagedProto, localProto).catch(() => {});
+        });
+      } catch {
+        // staged proto not present
+      }
+    }
+
+    const localDb = path.join(localSub, 'conversation_summaries.db');
+    const stageDb = path.join(stageSub, 'conversation_summaries.db');
+    const protectedIds = await getProtectedConversationIds(localDb, patterns);
+
+    await mergeConversationFiles(
+      path.join(stageSub, 'conversations'),
+      path.join(localSub, 'conversations'),
+      protectedIds
+    );
+    await mergeBrainDirs(path.join(stageSub, 'brain'), path.join(localSub, 'brain'));
+    await mergeSummaryDbs(localDb, stageDb, {
+      preservePatterns: patterns,
+      clearCliSourceWhenTitled: sub === 'antigravity',
+    });
+  }
+
+  onLine?.(
+    'system',
+    patterns.length > 0
+      ? `[gemini] Merged server & local memory/chats (preserved [${workspaces.join(', ')}]).`
+      : '[gemini] Merged server & local memory and chats.'
+  );
+}
+
+/**
+ * Bidirectional IDE <-> CLI bridge:
+ * Synchronizes conversations/, brain/, and conversation_summaries.db between
+ * ~/.gemini/antigravity/ (Desktop IDE) and ~/.gemini/antigravity-cli/ (CLI / Web UI)
+ * without overwriting either side's summaries.
+ */
+export async function bridgeIdeAndCli(
   onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void
 ): Promise<void> {
   const geminiDir = getGeminiDir();
   const ideDir = path.join(geminiDir, 'antigravity');
   const cliDir = path.join(geminiDir, 'antigravity-cli');
 
-  try {
-    await fs.access(ideDir);
-  } catch {
-    return;
-  }
+  const hasIde = await fs.access(ideDir).then(() => true, () => false);
+  const hasCli = await fs.access(cliDir).then(() => true, () => false);
+  if (!hasIde && !hasCli) return;
 
+  await fs.mkdir(ideDir, { recursive: true });
   await fs.mkdir(cliDir, { recursive: true });
 
-  for (const sub of ['conversations', 'brain']) {
-    const src = path.join(ideDir, sub);
-    const dest = path.join(cliDir, sub);
-    try {
-      await fs.access(src);
-      await fs.mkdir(dest, { recursive: true });
-      await fs.cp(src, dest, { recursive: true, force: false, errorOnExist: false });
-      onLine?.('system', `[bridge] Synced ${sub}/ -> antigravity-cli/${sub}/`);
-    } catch {
-      // Source subdir doesn't exist
-    }
+  const ideCopied = await mergeConversationFiles(path.join(cliDir, 'conversations'), path.join(ideDir, 'conversations'));
+  const cliCopied = await mergeConversationFiles(path.join(ideDir, 'conversations'), path.join(cliDir, 'conversations'));
+
+  await mergeBrainDirs(path.join(cliDir, 'brain'), path.join(ideDir, 'brain'));
+  await mergeBrainDirs(path.join(ideDir, 'brain'), path.join(cliDir, 'brain'));
+
+  const ideDb = path.join(ideDir, 'conversation_summaries.db');
+  const cliDb = path.join(cliDir, 'conversation_summaries.db');
+
+  await mergeSummaryDbs(ideDb, cliDb, { clearCliSourceWhenTitled: true });
+  await mergeSummaryDbs(cliDb, ideDb);
+
+  if (ideCopied > 0 || cliCopied > 0) {
+    onLine?.('system', `[bridge] Synced conversations bidirectionally (CLI->IDE: ${ideCopied}, IDE->CLI: ${cliCopied}).`);
+  } else {
+    onLine?.('system', '[bridge] Synced IDE <-> CLI conversation summaries.');
   }
 
-  const srcDb = path.join(ideDir, 'conversation_summaries.db');
-  const destDb = path.join(cliDir, 'conversation_summaries.db');
-  try {
-    await fs.access(srcDb);
-    await fs.rm(`${destDb}-wal`, { force: true }).catch(() => {});
-    await fs.rm(`${destDb}-shm`, { force: true }).catch(() => {});
-    await fs.copyFile(srcDb, destDb);
-    onLine?.('system', '[bridge] Copied clean conversation_summaries.db to antigravity-cli/');
-    await pruneUntitledCliConversations(destDb, cliDir, onLine);
-  } catch {
-    // DB doesn't exist yet
-  }
+  await pruneUntitledCliConversations(cliDb, cliDir, onLine);
 }
+
+/**
+ * @deprecated Use `bridgeIdeAndCli` (kept as alias for backwards compatibility).
+ */
+export const bridgeIdeToCli = bridgeIdeAndCli;
 
 async function pruneUntitledCliConversations(
   dbPath: string,
