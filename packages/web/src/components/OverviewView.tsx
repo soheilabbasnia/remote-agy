@@ -18,7 +18,7 @@ interface OverviewViewProps {
   oauthBanner: { jobId: string; profileName: string; url: string } | null;
   onDismissAlert: (id: string) => void;
   onClearOAuthBanner: () => void;
-  onDispatchJob: (jobType: JobType, targetId?: string, params?: Record<string, unknown>) => void;
+  onDispatchJob: (jobType: JobType, targetId?: string, params?: Record<string, unknown>, deviceId?: string) => void;
 }
 
 function daysUntil(iso: string): number {
@@ -87,37 +87,60 @@ export function OverviewView({
         style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex flex-wrap items-center gap-2">
-          {(
-            [
-              ['sync_all', 'Sync All', true],
-              ['push', 'Push', false],
-              ['pull', 'Pull', false],
-              ['backup_vm', 'Backup VM', false],
-              ['provision_vm', 'Provision / Fast Start VM', false],
-            ] as const
-          ).map(([jobType, label, primary]) => (
-            <button
-              key={jobType}
-              type="button"
-              onClick={() => onDispatchJob(jobType)}
-              className="px-3.5 py-2 text-sm font-medium rounded border transition-colors"
-              style={
-                primary
-                  ? {
-                      backgroundColor: 'var(--cta-bg)',
-                      color: 'var(--cta-text)',
-                      borderColor: 'var(--cta-bg)',
-                    }
-                  : {
-                      backgroundColor: 'var(--btn-sec-bg)',
-                      color: 'var(--btn-sec-text)',
-                      borderColor: 'var(--btn-sec-border)',
-                    }
-              }
-            >
-              {label}
-            </button>
-          ))}
+          <button
+            type="button"
+            onClick={() => onDispatchJob('sync_all')}
+            className="px-3.5 py-2 text-sm font-medium rounded border transition-colors"
+            style={{
+              backgroundColor: 'var(--cta-bg)',
+              color: 'var(--cta-text)',
+              borderColor: 'var(--cta-bg)',
+            }}
+          >
+            Sync All
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const client = devices.find((d) => d.role === 'client' && d.status !== 'offline');
+              onDispatchJob('pull', undefined, undefined, client?.id);
+            }}
+            className="px-3.5 py-2 text-sm font-medium rounded border transition-colors"
+            style={{
+              backgroundColor: 'var(--btn-sec-bg)',
+              color: 'var(--btn-sec-text)',
+              borderColor: 'var(--btn-sec-border)',
+            }}
+          >
+            Server → Laptop
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onDispatchJob('backup_vm')}
+            className="px-3.5 py-2 text-sm font-medium rounded border transition-colors"
+            style={{
+              backgroundColor: 'var(--btn-sec-bg)',
+              color: 'var(--btn-sec-text)',
+              borderColor: 'var(--btn-sec-border)',
+            }}
+          >
+            Backup Server
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onDispatchJob('provision_vm')}
+            className="px-3.5 py-2 text-sm font-medium rounded border transition-colors"
+            style={{
+              backgroundColor: 'var(--btn-sec-bg)',
+              color: 'var(--btn-sec-text)',
+              borderColor: 'var(--btn-sec-border)',
+            }}
+          >
+            Start / Provision VM
+          </button>
         </div>
         <button
           type="button"
@@ -129,7 +152,7 @@ export function OverviewView({
             borderColor: 'var(--btn-sec-border)',
           }}
         >
-          Refresh Storage Stats
+          Refresh Storage
         </button>
       </div>
 
@@ -359,7 +382,7 @@ export function OverviewView({
         </h2>
         {snapshots.length === 0 ? (
           <div className="text-sm" style={{ color: 'var(--text-muted)' }}>
-            No snapshots recorded yet. Run <code className="font-mono">Refresh Storage Stats</code> or trigger a sync.
+            No snapshots recorded yet. Run <code className="font-mono">Refresh Storage</code> or trigger a sync.
           </div>
         ) : (
           <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>

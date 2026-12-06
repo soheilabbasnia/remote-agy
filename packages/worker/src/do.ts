@@ -37,6 +37,7 @@ const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 export class ControlPlaneDO extends DurableObject<WorkerEnv> {
   private sql: SqlStorage;
   private pendingMigrations = new Map<string, { oldSlug: string; newSlug: string }>();
+  private pendingSyncAll = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
@@ -533,9 +534,19 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
     const vmTargeted = new Set<JobType>(['account_save', 'account_switch', 'account_add', 'backup_vm', 'pull']);
     const clientTargeted = new Set<JobType>(['provision_vm', 'migrate_vm', 'fast_start_vm', 'delete_vm']);
 
+    let effectiveJobType = params.jobType;
     let targetDevice: Device | undefined;
     if (params.deviceId) {
       targetDevice = devices.find((d) => d.id === params.deviceId && d.status !== 'offline');
+    } else if (params.jobType === 'sync_all') {
+      const onlineVm = devices.find((d) => d.role === 'vm' && d.status !== 'offline');
+      if (onlineVm) {
+        targetDevice = onlineVm;
+        effectiveJobType = 'push';
+      } else {
+        targetDevice = devices.find((d) => d.role === 'client' && d.status !== 'offline');
+        effectiveJobType = 'pull';
+      }
     } else if (vmTargeted.has(params.jobType)) {
       targetDevice =
         devices.find((d) => d.role === 'vm' && d.status !== 'offline' && (!params.targetId || d.vmSlug === params.targetId)) ??
@@ -566,7 +577,7 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
     const buckets = await this.listBucketsWithCreds();
     const job: JobRecord = {
       id: this.newId('job'),
-      type: params.jobType,
+      type: effectiveJobType,
       targetId: params.targetId,
       deviceId: targetDevice.id,
       status: 'running',
@@ -584,6 +595,10 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
       job.startedAt,
       job.dryRun ? 1 : 0
     );
+
+    if (params.jobType === 'sync_all' && effectiveJobType === 'push') {
+      this.pendingSyncAll.add(job.id);
+    }
 
     if (job.type === 'migrate_vm') {
       const oldSlug = String(params.extraParams?.oldSlug ?? job.targetId ?? '');
@@ -781,17 +796,16 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
                 );
               }
             }
-            if (job.status === 'succeeded' && job.type === 'sync_all') {
-              const sourceDev = this.listDevices().find((d) => d.id === job.deviceId);
-              if (!sourceDev || sourceDev.role === 'client') {
-                const onlineVm = this.listDevices().find((d) => d.role === 'vm' && d.status !== 'offline');
-                if (onlineVm) {
+            if (this.pendingSyncAll.has(completedJobId)) {
+              this.pendingSyncAll.delete(completedJobId);
+              if (job.status === 'succeeded') {
+                const onlineClient = this.listDevices().find((d) => d.role === 'client' && d.status !== 'offline');
+                if (onlineClient) {
                   await this.dispatchJob({
                     jobType: 'pull',
                     targetId: job.targetId,
-                    deviceId: onlineVm.id,
+                    deviceId: onlineClient.id,
                     dryRun: job.dryRun,
-                    extraParams: { includeGemini: false },
                   });
                 }
               }

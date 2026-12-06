@@ -492,25 +492,11 @@ export function ProjectsView({
 
                     <button
                       type="button"
-                      onClick={() => onDispatchJob('push', p.id)}
-                      className="px-2.5 py-1.5 text-sm font-mono rounded border"
-                      style={{
-                        backgroundColor: 'var(--btn-sec-bg)',
-                        borderColor: 'var(--btn-sec-border)',
-                        color: 'var(--btn-sec-text)',
-                      }}
-                      title="Push project changes from Laptop"
-                    >
-                      Push
-                    </button>
-
-                    <button
-                      type="button"
                       onClick={() => {
                         const client = devices.find((d) => d.role === 'client' && d.status !== 'offline');
                         onDispatchJob('pull', p.id, undefined, client?.id);
                       }}
-                      className="px-2.5 py-1.5 text-sm font-mono rounded border"
+                      className="px-3 py-1.5 text-sm font-mono rounded border"
                       style={{
                         backgroundColor: 'var(--btn-sec-bg)',
                         borderColor: 'var(--btn-sec-border)',
@@ -519,19 +505,6 @@ export function ProjectsView({
                       title="Pull latest changes onto Laptop"
                     >
                       Pull
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => onDispatchJob('sync_all', p.id)}
-                      className="px-2.5 py-1.5 text-sm font-mono rounded border"
-                      style={{
-                        backgroundColor: 'var(--btn-sec-bg)',
-                        borderColor: 'var(--btn-sec-border)',
-                        color: 'var(--btn-sec-text)',
-                      }}
-                    >
-                      Sync
                     </button>
 
                     <button
