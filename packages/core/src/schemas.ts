@@ -216,6 +216,7 @@ export const JobTypeSchema = z.enum([
   'storage_prune',
   'snapshot_restore',
   'r2_connect',
+  'delete_vm',
 ]);
 export type JobType = z.infer<typeof JobTypeSchema>;
 
@@ -238,6 +239,7 @@ export type JobRecord = z.infer<typeof JobRecordSchema>;
 
 export const AlertKindSchema = z.enum([
   'vm_expiring',
+  'vm_migration_confirm',
   'r2_quota_warning',
   'backup_failed',
   'device_offline',

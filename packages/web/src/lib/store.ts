@@ -24,6 +24,7 @@ export interface FsEntry {
   path: string;
   isDir: boolean;
   isGit: boolean;
+  envFiles?: string[];
 }
 
 export interface ControlPlaneState {
@@ -40,6 +41,7 @@ export interface ControlPlaneState {
   logs: LogStreamLine[];
   oauthBanner: { jobId: string; profileName: string; url: string } | null;
   fsList: { path: string; entries: FsEntry[]; error?: string } | null;
+  fsPick: { entries: FsEntry[]; error?: string } | null;
 }
 
 export function useControlPlane(enabled = true) {
@@ -58,6 +60,7 @@ export function useControlPlane(enabled = true) {
     logs: [],
     oauthBanner: null,
     fsList: null,
+    fsPick: null,
   });
 
   const sendWs = useCallback((msg: UiToWorkerMessage) => {
@@ -144,6 +147,12 @@ export function useControlPlane(enabled = true) {
                 fsList: { path: msg.path, entries: msg.entries, error: msg.error },
               }));
               break;
+            case 'event:fs_pick_result':
+              setState((s) => ({
+                ...s,
+                fsPick: { entries: msg.entries, error: msg.error },
+              }));
+              break;
           }
         } catch {
           // Ignore malformed frame
@@ -206,17 +215,35 @@ export function useControlPlane(enabled = true) {
     [sendWs]
   );
 
+  const pickAgentFs = useCallback(
+    (deviceId: string) => {
+      setState((s) => ({ ...s, fsPick: null }));
+      sendWs({
+        type: 'ui:fs_pick',
+        requestId: String(Date.now()),
+        deviceId,
+      });
+    },
+    [sendWs]
+  );
+
+  const clearFsPick = useCallback(() => {
+    setState((s) => ({ ...s, fsPick: null }));
+  }, []);
+
   return {
     state,
     dispatchJob,
     cancelJob,
     clearLogs,
     browseAgentFs,
+    pickAgentFs,
+    clearFsPick,
     clearOAuthBanner: () => setState((s) => ({ ...s, oauthBanner: null })),
     addBucket: (input: R2BucketInput) =>
       apiFetch<{ ok: boolean; id: string }>('/api/buckets', { method: 'POST', body: JSON.stringify(input) }),
     deleteBucket: (id: string) => apiFetch('/api/buckets/' + id, { method: 'DELETE' }),
-    addProject: (input: { localPath: string; name?: string; bucketId?: string; type?: 'git' | 'folder' }) =>
+    addProject: (input: { localPath: string; name?: string; bucketId?: string; type?: 'git' | 'folder'; envFiles?: string[] }) =>
       apiFetch('/api/projects', { method: 'POST', body: JSON.stringify(input) }),
     updateProjectBucket: (id: string, bucketId: string) =>
       apiFetch('/api/projects/' + id, { method: 'PATCH', body: JSON.stringify({ bucketId }) }),

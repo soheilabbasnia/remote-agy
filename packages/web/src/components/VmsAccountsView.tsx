@@ -21,7 +21,6 @@ interface VmsAccountsViewProps {
   onDeleteVm: (id: string) => Promise<unknown>;
   onAddBucket: (input: R2BucketInput) => Promise<unknown>;
   onDeleteBucket: (id: string) => Promise<unknown>;
-  onConnectR2: (isPrimary: boolean) => void;
   onApprovePair: (code: string) => Promise<unknown>;
   onRevokeDevice: (id: string) => Promise<unknown>;
   onDispatchJob: (jobType: JobType, targetId?: string, params?: Record<string, unknown>) => void;
@@ -42,15 +41,6 @@ interface VmsAccountsViewProps {
   onSwitchGitHubAccount: (id: string) => Promise<unknown>;
   onRemoveGitHubAccount: (id: string) => Promise<unknown>;
   onDeleteAccount: (name: string) => Promise<unknown>;
-  getCloudflareAccounts: () => Promise<{ accounts: Array<{ id: string; accountId: string; accountName?: string; updatedAt: string }> }>;
-  onStartCloudflareOAuth: (redirectUri: string) => Promise<{ authUrl: string; state: string; redirectUri: string }>;
-  onCompleteCloudflareOAuth: (payload: { code: string; state: string; isPrimary?: boolean; bucketName?: string }) => Promise<{
-    ok: boolean;
-    accountId: string;
-    accountName?: string;
-    bucketName: string;
-    credentialsRegistered: boolean;
-  }>;
 }
 
 export function VmsAccountsView({
@@ -63,7 +53,6 @@ export function VmsAccountsView({
   onDeleteVm,
   onAddBucket,
   onDeleteBucket,
-  onConnectR2,
   onApprovePair,
   onRevokeDevice,
   onDispatchJob,
@@ -76,14 +65,9 @@ export function VmsAccountsView({
   onSwitchGitHubAccount,
   onRemoveGitHubAccount,
   onDeleteAccount,
-  getCloudflareAccounts,
-  onStartCloudflareOAuth,
-  onCompleteCloudflareOAuth,
 }: VmsAccountsViewProps) {
   // VM form
   const [vmSlug, setVmSlug] = useState('');
-  const [vmSnapshot, setVmSnapshot] = useState('freestyle/ubuntu');
-  const [vmInterval, setVmInterval] = useState<30 | 60>(30);
 
   // Account form
   const [newAccountName, setNewAccountName] = useState('');
@@ -98,18 +82,14 @@ export function VmsAccountsView({
     }, 2000);
   };
 
-  // R2 Bucket form
+  // Storage Bucket form (Backblaze B2 / S3)
   const [showAddBucket, setShowAddBucket] = useState(false);
   const [bLabel, setBLabel] = useState('');
-  const [bAccountId, setBAccountId] = useState('');
   const [bEndpoint, setBEndpoint] = useState('');
   const [bBucketName, setBBucketName] = useState('');
   const [bAccessKey, setBAccessKey] = useState('');
   const [bSecretKey, setBSecretKey] = useState('');
   const [bQuota, setBQuota] = useState(9.5);
-  const [cfOAuthUrl, setCfOAuthUrl] = useState<string | null>(null);
-  const [cfOAuthBusy, setCfOAuthBusy] = useState(false);
-  const [cfOAuthMsg, setCfOAuthMsg] = useState('');
 
   // Pairing & Settings
   const [pairCode, setPairCode] = useState('');
@@ -173,60 +153,7 @@ export function VmsAccountsView({
     };
 
     timer = window.setTimeout(() => void poll(), (ghOAuth.interval || 5) * 1000);
-    const handleConnectR2Click = async (isPrimary: boolean) => {
-    setCfOAuthMsg('');
-    setCfOAuthBusy(true);
-    try {
-      const existing = await getCloudflareAccounts().catch(() => ({ accounts: [] }));
-      if (existing.accounts.length > 0 && isPrimary) {
-        onConnectR2(isPrimary);
-        setCfOAuthBusy(false);
-        return;
-      }
-      const { authUrl } = await onStartCloudflareOAuth(`${window.location.origin}/`);
-      const popup = window.open(authUrl, 'cf_oauth', 'width=640,height=740');
-      if (!popup) {
-        setCfOAuthUrl(authUrl);
-        setCfOAuthMsg('Popup blocked — click the Cloudflare OAuth link below to authorize.');
-      }
-
-      const onMessage = async (ev: MessageEvent) => {
-        if (ev.origin !== window.location.origin) return;
-        const data = ev.data as { type?: string; code?: string; state?: string } | null;
-        if (!data || data.type !== 'cf-oauth-callback' || !data.code || !data.state) return;
-        window.removeEventListener('message', onMessage);
-        setCfOAuthUrl(null);
-        try {
-          const res = await onCompleteCloudflareOAuth({
-            code: data.code,
-            state: data.state,
-            isPrimary,
-          });
-          if (res.credentialsRegistered) {
-            setCfOAuthMsg(`Connected Cloudflare Account ${res.accountId} & registered bucket '${res.bucketName}'.`);
-          } else {
-            setBAccountId(res.accountId);
-            setBBucketName(res.bucketName);
-            setBLabel(isPrimary ? 'Primary R2' : `Overflow (${res.bucketName})`);
-            setShowAddBucket(true);
-            setCfOAuthMsg(
-              `Bucket '${res.bucketName}' created on account ${res.accountId}. Create an R2 API token in Cloudflare Dashboard and paste keys below.`
-            );
-          }
-        } catch (err) {
-          setCfOAuthMsg(err instanceof Error ? err.message : 'Cloudflare OAuth callback failed');
-        } finally {
-          setCfOAuthBusy(false);
-        }
-      };
-      window.addEventListener('message', onMessage);
-    } catch (err) {
-      setCfOAuthBusy(false);
-      setCfOAuthMsg(err instanceof Error ? err.message : 'Failed to start Cloudflare OAuth');
-    }
-  };
-
-  return () => {
+    return () => {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
@@ -235,7 +162,7 @@ export function VmsAccountsView({
   const handleAddVm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!vmSlug.trim()) return;
-    await onSaveVm({ slug: vmSlug.trim(), snapshot: vmSnapshot.trim(), backupIntervalMin: vmInterval });
+    await onSaveVm({ slug: vmSlug.trim(), backupIntervalMin: 30 });
     setVmSlug('');
   };
 
@@ -243,8 +170,8 @@ export function VmsAccountsView({
     e.preventDefault();
     await onAddBucket({
       label: bLabel.trim(),
-      accountId: bAccountId.trim(),
-      endpoint: bEndpoint.trim() || undefined,
+      accountId: 's3',
+      endpoint: bEndpoint.trim(),
       bucketName: bBucketName.trim(),
       accessKeyId: bAccessKey.trim(),
       secretAccessKey: bSecretKey.trim(),
@@ -255,7 +182,6 @@ export function VmsAccountsView({
       retentionPolicy: { keepLast: 10, keepDaily: 7, keepWeekly: 4 },
     });
     setBLabel('');
-    setBAccountId('');
     setBEndpoint('');
     setBBucketName('');
     setBAccessKey('');
@@ -279,59 +205,6 @@ export function VmsAccountsView({
     e.preventDefault();
     await saveSettings(settings);
     setSettingsMsg('Saved.');
-  };
-
-  const handleConnectR2Click = async (isPrimary: boolean) => {
-    setCfOAuthMsg('');
-    setCfOAuthBusy(true);
-    try {
-      const existing = await getCloudflareAccounts().catch(() => ({ accounts: [] }));
-      if (existing.accounts.length > 0 && isPrimary) {
-        onConnectR2(isPrimary);
-        setCfOAuthBusy(false);
-        return;
-      }
-      const { authUrl } = await onStartCloudflareOAuth(`${window.location.origin}/`);
-      const popup = window.open(authUrl, 'cf_oauth', 'width=640,height=740');
-      if (!popup) {
-        setCfOAuthUrl(authUrl);
-        setCfOAuthMsg('Popup blocked — click the Cloudflare OAuth link below to authorize.');
-      }
-
-      const onMessage = async (ev: MessageEvent) => {
-        if (ev.origin !== window.location.origin) return;
-        const data = ev.data as { type?: string; code?: string; state?: string } | null;
-        if (!data || data.type !== 'cf-oauth-callback' || !data.code || !data.state) return;
-        window.removeEventListener('message', onMessage);
-        setCfOAuthUrl(null);
-        try {
-          const res = await onCompleteCloudflareOAuth({
-            code: data.code,
-            state: data.state,
-            isPrimary,
-          });
-          if (res.credentialsRegistered) {
-            setCfOAuthMsg(`Connected Cloudflare Account ${res.accountId} & registered bucket '${res.bucketName}'.`);
-          } else {
-            setBAccountId(res.accountId);
-            setBBucketName(res.bucketName);
-            setBLabel(isPrimary ? 'Primary R2' : `Overflow (${res.bucketName})`);
-            setShowAddBucket(true);
-            setCfOAuthMsg(
-              `Bucket '${res.bucketName}' created on account ${res.accountId}. Create an R2 API token in Cloudflare Dashboard and paste keys below.`
-            );
-          }
-        } catch (err) {
-          setCfOAuthMsg(err instanceof Error ? err.message : 'Cloudflare OAuth callback failed');
-        } finally {
-          setCfOAuthBusy(false);
-        }
-      };
-      window.addEventListener('message', onMessage);
-    } catch (err) {
-      setCfOAuthBusy(false);
-      setCfOAuthMsg(err instanceof Error ? err.message : 'Failed to start Cloudflare OAuth');
-    }
   };
 
   return (
@@ -358,30 +231,6 @@ export function VmsAccountsView({
               color: 'var(--text-primary)',
             }}
           />
-          <input
-            value={vmSnapshot}
-            onChange={(e) => setVmSnapshot(e.target.value)}
-            placeholder="freestyle/ubuntu"
-            className="px-3.5 py-2 text-sm font-mono rounded border"
-            style={{
-              backgroundColor: 'var(--bg-canvas)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-primary)',
-            }}
-          />
-          <select
-            value={vmInterval}
-            onChange={(e) => setVmInterval(Number(e.target.value) === 60 ? 60 : 30)}
-            className="px-3.5 py-2 text-sm font-mono rounded border"
-            style={{
-              backgroundColor: 'var(--bg-canvas)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-primary)',
-            }}
-          >
-            <option value={30}>Cron: 30m</option>
-            <option value={60}>Cron: 60m</option>
-          </select>
           <button
             type="submit"
             className="px-3.5 py-2 text-sm font-medium rounded"
@@ -395,60 +244,7 @@ export function VmsAccountsView({
           {vms.map((vm) => {
             const daysLeft = Math.max(0, Math.ceil((Date.parse(vm.expiresAt) - Date.now()) / 86_400_000));
             const pctLeft = Math.min(100, (daysLeft / 30) * 100);
-            const handleConnectR2Click = async (isPrimary: boolean) => {
-    setCfOAuthMsg('');
-    setCfOAuthBusy(true);
-    try {
-      const existing = await getCloudflareAccounts().catch(() => ({ accounts: [] }));
-      if (existing.accounts.length > 0 && isPrimary) {
-        onConnectR2(isPrimary);
-        setCfOAuthBusy(false);
-        return;
-      }
-      const { authUrl } = await onStartCloudflareOAuth(`${window.location.origin}/`);
-      const popup = window.open(authUrl, 'cf_oauth', 'width=640,height=740');
-      if (!popup) {
-        setCfOAuthUrl(authUrl);
-        setCfOAuthMsg('Popup blocked — click the Cloudflare OAuth link below to authorize.');
-      }
-
-      const onMessage = async (ev: MessageEvent) => {
-        if (ev.origin !== window.location.origin) return;
-        const data = ev.data as { type?: string; code?: string; state?: string } | null;
-        if (!data || data.type !== 'cf-oauth-callback' || !data.code || !data.state) return;
-        window.removeEventListener('message', onMessage);
-        setCfOAuthUrl(null);
-        try {
-          const res = await onCompleteCloudflareOAuth({
-            code: data.code,
-            state: data.state,
-            isPrimary,
-          });
-          if (res.credentialsRegistered) {
-            setCfOAuthMsg(`Connected Cloudflare Account ${res.accountId} & registered bucket '${res.bucketName}'.`);
-          } else {
-            setBAccountId(res.accountId);
-            setBBucketName(res.bucketName);
-            setBLabel(isPrimary ? 'Primary R2' : `Overflow (${res.bucketName})`);
-            setShowAddBucket(true);
-            setCfOAuthMsg(
-              `Bucket '${res.bucketName}' created on account ${res.accountId}. Create an R2 API token in Cloudflare Dashboard and paste keys below.`
-            );
-          }
-        } catch (err) {
-          setCfOAuthMsg(err instanceof Error ? err.message : 'Cloudflare OAuth callback failed');
-        } finally {
-          setCfOAuthBusy(false);
-        }
-      };
-      window.addEventListener('message', onMessage);
-    } catch (err) {
-      setCfOAuthBusy(false);
-      setCfOAuthMsg(err instanceof Error ? err.message : 'Failed to start Cloudflare OAuth');
-    }
-  };
-
-  return (
+            return (
               <div
                 key={vm.id}
                 className="p-4 rounded border space-y-2"
@@ -631,83 +427,40 @@ export function VmsAccountsView({
         </div>
       </section>
 
-      {/* 3. Multi-Account R2 Storage Pool */}
+      {/* 3. Multi-Account Storage Pool (Backblaze B2 / S3) */}
       <section
         className="p-5 rounded border space-y-3"
         style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-            Cloudflare R2 Storage Pool ({buckets.length})
+            Backblaze B2 / S3 Storage Pool ({buckets.length})
           </h2>
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={cfOAuthBusy}
-              onClick={() => void handleConnectR2Click(buckets.length === 0)}
-              className="px-3 py-1.5 text-sm font-medium rounded disabled:opacity-50"
-              style={{ backgroundColor: 'var(--cta-bg)', color: 'var(--cta-text)' }}
-            >
-              {cfOAuthBusy
-                ? 'Authorizing Cloudflare...'
-                : buckets.length === 0
-                  ? '+ Connect Primary R2 Account'
-                  : '+ Add Overflow R2 Account'}
-            </button>
-            <button
-              type="button"
               onClick={() => setShowAddBucket((v) => !v)}
-              className="px-3 py-1.5 text-xs font-mono rounded border"
+              className="px-3 py-1.5 text-sm font-medium rounded"
               style={{
-                backgroundColor: 'var(--btn-sec-bg)',
-                borderColor: 'var(--btn-sec-border)',
-                color: 'var(--btn-sec-text)',
+                backgroundColor: 'var(--cta-bg)',
+                color: 'var(--cta-text)',
               }}
             >
-              {showAddBucket ? 'Hide Manual Form' : 'Manual S3 Credentials'}
+              {showAddBucket ? 'Hide Form' : '+ Add Backblaze / S3 Bucket'}
             </button>
           </div>
         </div>
 
-        {(cfOAuthMsg || cfOAuthUrl) && (
-          <div
-            className="p-3 rounded border text-xs font-mono flex flex-wrap items-center justify-between gap-2"
-            style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-          >
-            <span>{cfOAuthMsg}</span>
-            {cfOAuthUrl && (
-              <a
-                href={cfOAuthUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="underline"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                Open Cloudflare OAuth -&gt;
-              </a>
-            )}
-          </div>
-        )}
-
         {showAddBucket && (
           <form onSubmit={handleAddBucket} className="p-4 rounded border grid grid-cols-1 sm:grid-cols-2 gap-2.5" style={{ borderColor: 'var(--border-active)', backgroundColor: 'var(--bg-elevated)' }}>
-            <input required value={bLabel} onChange={(e) => setBLabel(e.target.value)} placeholder="Label (e.g. Account 2 Overflow)" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
-            <input required={!bEndpoint.trim()} value={bAccountId} onChange={(e) => setBAccountId(e.target.value)} placeholder={bEndpoint.trim() ? 'Cloudflare Account ID (optional for custom S3)' : 'Cloudflare Account ID'} className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
-            <input type="url" value={bEndpoint} onChange={(e) => setBEndpoint(e.target.value)} placeholder="https://s3.us-west-004.backblazeb2.com (leave empty for R2)" className="px-3.5 py-2 text-sm font-mono rounded border sm:col-span-2" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
-            <input required value={bBucketName} onChange={(e) => setBBucketName(e.target.value)} placeholder="R2 Bucket Name" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
+            <input required value={bLabel} onChange={(e) => setBLabel(e.target.value)} placeholder="Label (e.g. Backblaze Primary)" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
+            <input required value={bBucketName} onChange={(e) => setBBucketName(e.target.value)} placeholder="Bucket Name" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
+            <input required type="url" value={bEndpoint} onChange={(e) => setBEndpoint(e.target.value)} placeholder="S3 Endpoint URL (e.g. https://s3.us-west-004.backblazeb2.com)" className="px-3.5 py-2 text-sm font-mono rounded border sm:col-span-2" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
             <input required type="number" step="0.5" value={bQuota} onChange={(e) => setBQuota(Number(e.target.value))} placeholder="Quota GB (9.5)" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
-            <input required value={bAccessKey} onChange={(e) => setBAccessKey(e.target.value)} placeholder="R2 Access Key ID" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
-            <input required type="password" value={bSecretKey} onChange={(e) => setBSecretKey(e.target.value)} placeholder="R2 Secret Access Key" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
-            <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2">
-              <a
-                href="https://dash.cloudflare.com/?to=/:account/r2/api-tokens"
-                target="_blank"
-                rel="noreferrer"
-                className="text-xs font-mono underline"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                Create R2 API Token in Cloudflare Dashboard -&gt;
-              </a>
+            <div />
+            <input required value={bAccessKey} onChange={(e) => setBAccessKey(e.target.value)} placeholder="Key ID (Access Key)" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
+            <input required type="password" value={bSecretKey} onChange={(e) => setBSecretKey(e.target.value)} placeholder="Application Key (Secret Key)" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
+            <div className="sm:col-span-2 flex justify-end">
               <button type="submit" className="px-3.5 py-2 text-sm font-medium rounded" style={{ backgroundColor: 'var(--cta-bg)', color: 'var(--cta-text)' }}>
                 Save Encrypted Bucket
               </button>

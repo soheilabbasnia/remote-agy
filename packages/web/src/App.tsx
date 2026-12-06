@@ -3,7 +3,6 @@ import type { Project } from '@remote-agy/core';
 import { EnvVaultDrawer } from './components/EnvVaultDrawer.js';
 import { LiveConsoleDrawer } from './components/LiveConsoleDrawer.js';
 import { LoginScreen } from './components/LoginScreen.js';
-import { OnboardingWizard } from './components/OnboardingWizard.js';
 import { OverviewView } from './components/OverviewView.js';
 import { ProjectsView } from './components/ProjectsView.js';
 import { TopBar } from './components/TopBar.js';
@@ -21,8 +20,6 @@ export function App() {
   const [view, setView] = useState<NavView>('overview');
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [envProject, setEnvProject] = useState<Project | null>(null);
-  const [wizardOpen, setWizardOpen] = useState(false);
-  const [wizardAutoChecked, setWizardAutoChecked] = useState(false);
   const [jobError, setJobError] = useState('');
 
   useEffect(() => {
@@ -71,15 +68,6 @@ export function App() {
     setAuthState('unauthenticated');
   };
 
-  useEffect(() => {
-    if (cp.state.connected && !wizardAutoChecked) {
-      setWizardAutoChecked(true);
-      if (cp.state.buckets.length === 0 && cp.state.devices.length === 0) {
-        setWizardOpen(true);
-      }
-    }
-  }, [cp.state.connected, cp.state.buckets.length, cp.state.devices.length, wizardAutoChecked]);
-
   const activeJob = cp.state.jobs.find((j) => j.status === 'running' || j.status === 'queued');
 
   const handleDispatchJob = (
@@ -99,7 +87,7 @@ export function App() {
   const navItems: Array<{ id: NavView; label: string }> = [
     { id: 'overview', label: 'Overview' },
     { id: 'projects', label: 'Projects & Env' },
-    { id: 'vms', label: 'VMs, Accounts & R2' },
+    { id: 'vms', label: 'VMs, Accounts & Storage' },
   ];
 
   if (authState === 'checking') {
@@ -133,7 +121,6 @@ export function App() {
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onSyncAll={() => handleDispatchJob('sync_all')}
-        onOpenWizard={() => setWizardOpen(true)}
         onLogout={devMode ? undefined : () => void handleLogout()}
       />
 
@@ -198,7 +185,10 @@ export function App() {
                 buckets={cp.state.buckets}
                 devices={cp.state.devices}
                 fsList={cp.state.fsList}
+                fsPick={cp.state.fsPick}
                 onBrowseFs={cp.browseAgentFs}
+                onPickFs={cp.pickAgentFs}
+                onClearFsPick={cp.clearFsPick}
                 onAddProject={cp.addProject}
                 onUpdateBucket={cp.updateProjectBucket}
                 onDeleteProject={cp.deleteProject}
@@ -218,16 +208,12 @@ export function App() {
                 onDeleteVm={cp.deleteVm}
                 onAddBucket={cp.addBucket}
                 onDeleteBucket={cp.deleteBucket}
-                onConnectR2={(isPrimary) => handleDispatchJob('r2_connect', undefined, { isPrimary })}
                 onApprovePair={cp.approvePair}
                 onStartGitHubOAuth={cp.startGitHubOAuth}
                 onPollGitHubOAuth={cp.pollGitHubOAuth}
                 onSwitchGitHubAccount={cp.switchGitHubAccount}
                 onRemoveGitHubAccount={cp.removeGitHubAccount}
                 onDeleteAccount={cp.deleteAccount}
-                getCloudflareAccounts={cp.getCloudflareAccounts}
-                onStartCloudflareOAuth={cp.startCloudflareOAuth}
-                onCompleteCloudflareOAuth={cp.completeCloudflareOAuth}
                 onRevokeDevice={cp.revokeDevice}
                 onDispatchJob={handleDispatchJob}
                 getSettings={cp.getSettings}
@@ -279,15 +265,6 @@ export function App() {
         getEnvBlobs={cp.getEnvBlobs}
         putEnvBlob={cp.putEnvBlob}
         onSyncEnv={(pid) => handleDispatchJob('pull', pid)}
-      />
-
-      {/* 4-Step Onboarding Wizard */}
-      <OnboardingWizard
-        open={wizardOpen}
-        onClose={() => setWizardOpen(false)}
-        onAddBucket={cp.addBucket}
-        onApprovePair={cp.approvePair}
-        onSaveVm={cp.saveVm}
       />
     </div>
   );

@@ -85,6 +85,21 @@ export const AgentToWorkerMessageSchema = z.discriminatedUnion('type', [
         path: z.string(),
         isDir: z.boolean(),
         isGit: z.boolean(),
+        envFiles: z.array(z.string()).optional(),
+      })
+    ),
+    error: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('fs:pick_result'),
+    requestId: z.string(),
+    entries: z.array(
+      z.object({
+        name: z.string(),
+        path: z.string(),
+        isDir: z.boolean(),
+        isGit: z.boolean(),
+        envFiles: z.array(z.string()).optional(),
       })
     ),
     error: z.string().optional(),
@@ -119,6 +134,14 @@ export const WorkerToAgentMessageSchema = z.discriminatedUnion('type', [
     path: z.string(),
   }),
   z.object({
+    type: z.literal('fs:pick'),
+    requestId: z.string(),
+  }),
+  z.object({
+    type: z.literal('account:delete'),
+    name: z.string(),
+  }),
+  z.object({
     type: z.literal('ping'),
     ts: z.string().datetime(),
   }),
@@ -148,6 +171,11 @@ export const UiToWorkerMessageSchema = z.discriminatedUnion('type', [
     requestId: z.string(),
     deviceId: z.string(),
     path: z.string(),
+  }),
+  z.object({
+    type: z.literal('ui:fs_pick'),
+    requestId: z.string(),
+    deviceId: z.string(),
   }),
   z.object({
     type: z.literal('ping'),
@@ -201,6 +229,21 @@ export const WorkerToUiMessageSchema = z.discriminatedUnion('type', [
         path: z.string(),
         isDir: z.boolean(),
         isGit: z.boolean(),
+        envFiles: z.array(z.string()).optional(),
+      })
+    ),
+    error: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('event:fs_pick_result'),
+    requestId: z.string(),
+    entries: z.array(
+      z.object({
+        name: z.string(),
+        path: z.string(),
+        isDir: z.boolean(),
+        isGit: z.boolean(),
+        envFiles: z.array(z.string()).optional(),
       })
     ),
     error: z.string().optional(),

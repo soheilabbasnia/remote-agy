@@ -15,6 +15,7 @@ import {
 import WebSocket from 'ws';
 import {
   addAgyAccountInteractive,
+  deleteAgyProfile,
   getActiveProfileName,
   listAgyProfiles,
   restoreAgyProfileFromBundle,
@@ -31,7 +32,7 @@ import {
   writeLocalConfig,
 } from './config.js';
 import { discoverEnvFiles, sealEnvFile, unsealEnvBlob, writeRestoredEnvFile } from './env-vault.js';
-import { execCmd } from './exec.js';
+import { commandExists, execCmd } from './exec.js';
 import { pullGeminiState, pushGeminiState } from './gemini-sync.js';
 import { syncFolderProject, syncGitProject } from './git-sync.js';
 import { resolveBucket } from './r2-router.js';
@@ -213,6 +214,17 @@ export class RagyDaemon {
           return;
         }
 
+        if (msg.type === 'fs:pick') {
+          await this.handleFsPick(msg.requestId);
+          return;
+        }
+
+        if (msg.type === 'account:delete') {
+          await deleteAgyProfile(msg.name).catch(() => {});
+          this.sendWs({ type: 'state:report', accounts: await listAgyProfiles() });
+          return;
+        }
+
         if (msg.type === 'job:start') {
           void this.runJob(msg);
         }
@@ -263,7 +275,8 @@ export class RagyDaemon {
             } catch {
               // not git
             }
-            return { name: d.name, path: full, isDir: true, isGit };
+            const envFiles = await discoverEnvFiles(full).catch(() => []);
+            return { name: d.name, path: full, isDir: true, isGit, envFiles };
           })
       );
       this.sendWs({ type: 'fs:list_result', requestId, path: target, entries });
@@ -272,6 +285,82 @@ export class RagyDaemon {
         type: 'fs:list_result',
         requestId,
         path: target,
+        entries: [],
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleFsPick(requestId: string): Promise<void> {
+    try {
+      const platform = process.platform;
+      let pickedPaths: string[] = [];
+
+      if (platform === 'linux') {
+        if (await commandExists('zenity')) {
+          const res = await execCmd('zenity', [
+            '--file-selection',
+            '--directory',
+            '--multiple',
+            '--separator=|',
+            '--title=Select Project Folders',
+          ]);
+          if (res.exitCode === 0 && res.stdout.trim()) {
+            pickedPaths = res.stdout.trim().split('|').map((p) => p.trim()).filter(Boolean);
+          }
+        } else if (await commandExists('kdialog')) {
+          const res = await execCmd('kdialog', ['--getexistingdirectory', os.homedir(), '--title', 'Select Project Folder']);
+          if (res.exitCode === 0 && res.stdout.trim()) {
+            pickedPaths = [res.stdout.trim()];
+          }
+        } else {
+          throw new Error('No native folder picker found (install zenity or kdialog), use the folder browser below.');
+        }
+      } else if (platform === 'darwin') {
+        const res = await execCmd('osascript', [
+          '-e',
+          'set chosen to choose folder with prompt "Select Project Folders" with multiple selections allowed\nset out to ""\nrepeat with f in chosen\nset out to out & POSIX path of f & "\\n"\nend repeat\nreturn out',
+        ]);
+        if (res.exitCode === 0 && res.stdout.trim()) {
+          pickedPaths = res.stdout.trim().split('\n').map((p) => p.replace(/\/$/, '').trim()).filter(Boolean);
+        }
+      } else if (platform === 'win32') {
+        const psScript = [
+          'Add-Type -AssemblyName System.Windows.Forms',
+          '$d = New-Object System.Windows.Forms.FolderBrowserDialog',
+          '$d.Description = "Select Project Folder"',
+          'if ($d.ShowDialog() -eq "OK") { Write-Output $d.SelectedPath }',
+        ].join('; ');
+        const res = await execCmd('powershell', ['-NoProfile', '-Command', psScript]);
+        if (res.exitCode === 0 && res.stdout.trim()) {
+          pickedPaths = [res.stdout.trim()];
+        }
+      }
+
+      const entries = await Promise.all(
+        pickedPaths.map(async (full) => {
+          let isGit = false;
+          try {
+            await fs.access(path.join(full, '.git'));
+            isGit = true;
+          } catch {
+            // not git
+          }
+          const envFiles = await discoverEnvFiles(full).catch(() => []);
+          return {
+            name: path.basename(full) || full,
+            path: full,
+            isDir: true,
+            isGit,
+            envFiles,
+          };
+        })
+      );
+      this.sendWs({ type: 'fs:pick_result', requestId, entries });
+    } catch (err) {
+      this.sendWs({
+        type: 'fs:pick_result',
+        requestId,
         entries: [],
         error: err instanceof Error ? err.message : String(err),
       });
@@ -579,6 +668,7 @@ export class RagyDaemon {
           case 'account_save': {
             const name = String(msg.params.name || 'default');
             const saved = await saveAgyProfile(name, cfg.vaultMasterKey);
+            await restartAgyTmux(onLine);
             if (identity) {
               await fetch(`${identity.workerUrl.replace(/\/$/, '')}/api/accounts/${encodeURIComponent(name)}`, {
                 method: 'PUT',
@@ -593,6 +683,7 @@ export class RagyDaemon {
                 }),
               }).catch(() => {});
             }
+            this.sendWs({ type: 'agent:heartbeat', ts: new Date().toISOString(), activeAccount: name });
             this.sendWs({ type: 'state:report', accounts: await listAgyProfiles() });
             break;
           }
@@ -728,6 +819,25 @@ export class RagyDaemon {
               onLine,
               signal: controller.signal,
             });
+            break;
+          }
+
+          case 'delete_vm': {
+            const slug = SlugSchema.parse(String(msg.params.slug || msg.targetId || ''));
+            onLine('system', `[vm] Deleting Freestyle VM '${slug}'...`);
+            const res = await execCmd('freestyle', ['vm', 'delete', slug], {
+              env: cfg.freestyleApiKey ? { FREESTYLE_API_KEY: cfg.freestyleApiKey } : {},
+              onLine,
+              signal: controller.signal,
+            });
+            if (res.exitCode !== 0) {
+              throw new RagyError({
+                code: 'ERR_FREESTYLE_FAILED',
+                message: `Failed to delete Freestyle VM '${slug}' (exit ${res.exitCode}).`,
+                remediation: res.stderr.trim() || 'Check freestyle CLI authentication.',
+              });
+            }
+            onLine('system', `[vm] Deleted Freestyle VM '${slug}'.`);
             break;
           }
 

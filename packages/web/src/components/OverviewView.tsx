@@ -18,7 +18,7 @@ interface OverviewViewProps {
   oauthBanner: { jobId: string; profileName: string; url: string } | null;
   onDismissAlert: (id: string) => void;
   onClearOAuthBanner: () => void;
-  onDispatchJob: (jobType: JobType, targetId?: string) => void;
+  onDispatchJob: (jobType: JobType, targetId?: string, params?: Record<string, unknown>) => void;
 }
 
 function daysUntil(iso: string): number {
@@ -129,7 +129,7 @@ export function OverviewView({
             borderColor: 'var(--btn-sec-border)',
           }}
         >
-          Refresh R2 Stats
+          Refresh Storage Stats
         </button>
       </div>
 
@@ -139,34 +139,55 @@ export function OverviewView({
           <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
             Active Alerts
           </h2>
-          {alerts.map((a) => (
-            <div
-              key={a.id}
-              className="p-4 rounded border border-dashed flex items-start justify-between gap-3"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                borderColor: 'var(--text-secondary)',
-              }}
-            >
-              <div className="flex items-start gap-2.5 min-w-0">
-                <AlertIcon className="w-4 h-4 mt-0.5 shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-sm font-semibold">{a.title}</div>
-                  <div className="text-sm" style={{ color: 'var(--text-secondary)' }}>
-                    {a.detail}
+          {alerts.map((a) => {
+            const migMatch = a.kind === 'vm_migration_confirm' ? a.title.match(/^Migrate OK:\s*(\S+)\s*->\s*(\S+)/) : null;
+            const oldSlug = migMatch?.[1];
+            return (
+              <div
+                key={a.id}
+                className="p-4 rounded border border-dashed flex items-start justify-between gap-3"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--text-secondary)',
+                }}
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertIcon className="w-4 h-4 mt-0.5 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold">{a.title}</div>
+                    <div className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+                      {a.detail}
+                    </div>
                   </div>
                 </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {oldSlug && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (window.confirm(`Delete old Freestyle VM '${oldSlug}' permanently?`)) {
+                          onDispatchJob('delete_vm', oldSlug, { slug: oldSlug });
+                        }
+                      }}
+                      className="text-xs font-mono px-2.5 py-1 rounded"
+                      style={{ backgroundColor: 'var(--cta-bg)', color: 'var(--cta-text)' }}
+                    >
+                      Delete {oldSlug}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onDismissAlert(a.id)}
+                    className="text-sm font-mono px-2 py-0.5 border rounded shrink-0"
+                    style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                    title={oldSlug ? 'Keep old VM & dismiss' : 'Dismiss'}
+                  >
+                    {oldSlug ? 'Keep Old VM' : '×'}
+                  </button>
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => onDismissAlert(a.id)}
-                className="text-sm font-mono px-2 py-0.5 border rounded shrink-0"
-                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-              >
-                ×
-              </button>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -256,7 +277,7 @@ export function OverviewView({
                           )}
                         </div>
                         <div className="text-[11px] font-mono truncate" style={{ color: 'var(--text-secondary)' }}>
-                          {vm.snapshot} • cron {vm.backupIntervalMin}m • expires {daysLeft}d
+                          cron {vm.backupIntervalMin}m • expires {daysLeft}d
                         </div>
                       </div>
                     </div>
@@ -273,14 +294,14 @@ export function OverviewView({
         </div>
       </div>
 
-      {/* R2 Storage Pool Overview */}
+      {/* Storage Pool Overview */}
       <div
         className="p-5 rounded border space-y-3"
         style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-            R2 Storage Pool ({totalUsedGB.toFixed(2)} / {totalQuotaGB.toFixed(1)} GB)
+            Backblaze Storage Pool ({totalUsedGB.toFixed(2)} / {totalQuotaGB.toFixed(1)} GB)
           </h2>
           <span className="text-sm font-mono" style={{ color: 'var(--text-secondary)' }}>
             {totalPct.toFixed(1)}%
@@ -338,7 +359,7 @@ export function OverviewView({
         </h2>
         {snapshots.length === 0 ? (
           <div className="text-sm" style={{ color: 'var(--text-muted)' }}>
-            No snapshots recorded yet. Run <code className="font-mono">Refresh R2 Stats</code> or trigger a sync.
+            No snapshots recorded yet. Run <code className="font-mono">Refresh Storage Stats</code> or trigger a sync.
           </div>
         ) : (
           <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>

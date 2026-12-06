@@ -10,7 +10,6 @@ interface TopBarProps {
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   onSyncAll: () => void;
-  onOpenWizard: () => void;
   onLogout?: () => void;
 }
 
@@ -22,7 +21,6 @@ export function TopBar({
   theme,
   onToggleTheme,
   onSyncAll,
-  onOpenWizard,
   onLogout,
 }: TopBarProps) {
   const onlineCount = devices.filter((d) => d.status !== 'offline').length;
@@ -74,19 +72,6 @@ export function TopBar({
       </div>
 
       <div className="flex items-center gap-2.5 shrink-0">
-        <button
-          type="button"
-          onClick={onOpenWizard}
-          className="px-3.5 py-2 text-sm rounded border transition-colors"
-          style={{
-            backgroundColor: 'var(--btn-sec-bg)',
-            borderColor: 'var(--btn-sec-border)',
-            color: 'var(--btn-sec-text)',
-          }}
-        >
-          Setup
-        </button>
-
         <button
           type="button"
           onClick={onToggleTheme}

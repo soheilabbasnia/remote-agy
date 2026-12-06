@@ -179,6 +179,16 @@ export async function restoreAgyProfileFromBundle(
   };
 }
 
+export async function deleteAgyProfile(rawName: string): Promise<void> {
+  const name = ProfileNameSchema.parse(rawName);
+  const profDir = path.join(getProfilesDir(), name);
+  await fs.rm(profDir, { recursive: true, force: true });
+  const active = await getActiveProfileName();
+  if (active === name) {
+    await fs.rm(getActiveProfileFile(), { force: true }).catch(() => {});
+  }
+}
+
 export async function clearAllowlistedAuthFiles(): Promise<void> {
   const home = os.homedir();
   for (const rel of AGY_AUTH_ALLOWLIST) {

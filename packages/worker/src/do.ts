@@ -30,11 +30,13 @@ import { sendTelegramAlert } from './notify.js';
 import { bucketUsagePct, resolveR2Endpoint, selectBucketForNewProject } from './routing.js';
 import { requireEncryptionKey, sealSecret, unsealSecret } from './vault.js';
 
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const FIVE_DAYS_MS = 5 * 24 * 60 * 60 * 1000;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
 export class ControlPlaneDO extends DurableObject<WorkerEnv> {
   private sql: SqlStorage;
+  private pendingMigrations = new Map<string, { oldSlug: string; newSlug: string }>();
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
@@ -140,6 +142,11 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
         updated_at TEXT NOT NULL,
         file_count INTEGER NOT NULL DEFAULT 0,
         encrypted_bundle TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS deleted_agy_accounts (
+        name TEXT PRIMARY KEY,
+        deleted_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS github_vault (
@@ -268,16 +275,28 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
 
   private listVms(): VmRecord[] {
     const now = Date.now();
+    const onlineVmSlugs = new Set(
+      this.sql
+        .exec("SELECT vm_slug FROM devices WHERE role = 'vm' AND status != 'offline' AND revoked = 0 AND vm_slug IS NOT NULL")
+        .toArray()
+        .map((d) => String(d.vm_slug))
+    );
     const rows = this.sql.exec('SELECT * FROM vms ORDER BY is_primary DESC, created_at DESC').toArray();
     return rows.map((r) => {
+      const slug = String(r.slug);
       const expiresAt = String(r.expires_at);
       let status = String(r.status) as VmRecord['status'];
+      if (onlineVmSlugs.has(slug) && status === 'offline') {
+        status = 'online';
+      } else if (!onlineVmSlugs.has(slug) && status === 'online') {
+        status = 'offline';
+      }
       if (status !== 'provisioning' && Date.parse(expiresAt) - now <= FIVE_DAYS_MS) {
         status = 'expiring';
       }
       return {
         id: String(r.id),
-        slug: String(r.slug),
+        slug,
         snapshot: String(r.snapshot),
         team: r.team ? String(r.team) : undefined,
         status,
@@ -512,7 +531,7 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
 
     const devices = this.listDevices();
     const vmTargeted = new Set<JobType>(['account_save', 'account_switch', 'account_add', 'backup_vm', 'pull']);
-    const clientTargeted = new Set<JobType>(['provision_vm', 'migrate_vm', 'fast_start_vm']);
+    const clientTargeted = new Set<JobType>(['provision_vm', 'migrate_vm', 'fast_start_vm', 'delete_vm']);
 
     let targetDevice: Device | undefined;
     if (params.deviceId) {
@@ -565,6 +584,14 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
       job.startedAt,
       job.dryRun ? 1 : 0
     );
+
+    if (job.type === 'migrate_vm') {
+      const oldSlug = String(params.extraParams?.oldSlug ?? job.targetId ?? '');
+      const newSlug = String(params.extraParams?.newSlug ?? params.extraParams?.slug ?? '');
+      if (oldSlug && newSlug) {
+        this.pendingMigrations.set(job.id, { oldSlug, newSlug });
+      }
+    }
 
     const sent = this.sendToAgent(targetDevice.id, {
       type: 'job:start',
@@ -671,6 +698,13 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
           });
           break;
         }
+        case 'ui:fs_pick': {
+          this.sendToAgent(uiMsg.data.deviceId, {
+            type: 'fs:pick',
+            requestId: uiMsg.data.requestId,
+          });
+          break;
+        }
       }
       return;
     }
@@ -693,8 +727,19 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
           );
           const updated = this.listDevices().find((d) => d.id === deviceId);
           if (updated) {
+            if (updated.role === 'vm' && updated.vmSlug) {
+              this.sql.exec("UPDATE vms SET status = 'online' WHERE slug = ? AND status != 'provisioning'", updated.vmSlug);
+            }
             this.broadcastUi({ type: 'event:device_update', device: updated });
           }
+          if (agentMsg.data.type === 'agent:hello') {
+            const deletedRows = this.sql.exec('SELECT name FROM deleted_agy_accounts').toArray();
+            for (const dr of deletedRows) {
+              this.sendToAgent(deviceId, { type: 'account:delete', name: String(dr.name) });
+            }
+            await this.broadcastSnapshot();
+          }
+          await this.checkExpiringVmsAndAutoMigrate();
           break;
         }
         case 'job:log': {
@@ -725,6 +770,25 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
             if (job.status === 'failed' && job.type === 'backup_vm') {
               await this.emitAlert('backup_failed', 'Scheduled VM Backup Failed', job.error ?? 'Check console logs.');
             }
+            if (job.status === 'succeeded' && job.type === 'migrate_vm') {
+              const mig = this.pendingMigrations.get(completedJobId);
+              this.pendingMigrations.delete(completedJobId);
+              if (mig && mig.oldSlug && mig.newSlug && mig.oldSlug !== mig.newSlug) {
+                await this.emitAlert(
+                  'vm_migration_confirm',
+                  `Migrate OK: ${mig.oldSlug} -> ${mig.newSlug}`,
+                  `Migration to '${mig.newSlug}' finished. Verify everything transferred properly before deleting old VM '${mig.oldSlug}'.`
+                );
+              }
+            }
+            if (job.status === 'succeeded' && job.type === 'delete_vm' && job.targetId) {
+              this.sql.exec('DELETE FROM vms WHERE slug = ?', job.targetId);
+              this.sql.exec(
+                "UPDATE alerts SET dismissed = 1 WHERE kind = 'vm_migration_confirm' AND title LIKE ?",
+                `Migrate OK: ${job.targetId} -> %`
+              );
+              await this.broadcastSnapshot();
+            }
           }
           break;
         }
@@ -753,6 +817,15 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
           });
           break;
         }
+        case 'fs:pick_result': {
+          this.broadcastUi({
+            type: 'event:fs_pick_result',
+            requestId: agentMsg.data.requestId,
+            entries: agentMsg.data.entries,
+            error: agentMsg.data.error,
+          });
+          break;
+        }
         case 'state:report': {
           if (agentMsg.data.bucketUsage) {
             const now = this.nowIso();
@@ -776,8 +849,12 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
             }
           }
           if (agentMsg.data.accounts) {
+            const deletedNames = new Set(
+              this.sql.exec('SELECT name FROM deleted_agy_accounts').toArray().map((r) => String(r.name))
+            );
             this.sql.exec('UPDATE agy_accounts SET active = 0');
             for (const acc of agentMsg.data.accounts) {
+              if (deletedNames.has(acc.name)) continue;
               this.sql.exec(
                 `INSERT INTO agy_accounts (name, label, active, updated_at, file_count)
                  VALUES (?, ?, ?, ?, ?)
@@ -880,9 +957,56 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
         this.sql.exec("UPDATE devices SET status = 'offline' WHERE id = ?", deviceId);
         const updated = this.listDevices().find((d) => d.id === deviceId);
         if (updated) {
+          if (updated.role === 'vm' && updated.vmSlug) {
+            this.sql.exec("UPDATE vms SET status = 'offline' WHERE slug = ? AND status = 'online'", updated.vmSlug);
+            await this.broadcastSnapshot();
+          }
           this.broadcastUi({ type: 'event:device_update', device: updated });
         }
       }
+    }
+  }
+
+  private async broadcastSnapshot(): Promise<void> {
+    this.broadcastUi(this.buildStateSnapshot());
+  }
+
+  private async checkExpiringVmsAndAutoMigrate(): Promise<void> {
+    const now = Date.now();
+    const vms = this.listVms();
+    const primaryVm = vms.find((v) => v.primary) ?? vms[0];
+    if (!primaryVm) return;
+
+    const msLeft = Date.parse(primaryVm.expiresAt) - now;
+    if (msLeft <= 0 || msLeft > ONE_DAY_MS) return;
+
+    const settingKey = `auto_migrated_${primaryVm.slug}`;
+    const already = this.sql.exec('SELECT value FROM settings WHERE key = ?', settingKey).toArray()[0];
+    if (already) return;
+
+    const clientDevice = this.listDevices().find((d) => d.role === 'client' && d.status !== 'offline');
+    if (!clientDevice) return;
+
+    const existingSlugs = new Set(vms.map((v) => v.slug));
+    let newSlug = `${primaryVm.slug}-v2`;
+    if (existingSlugs.has(newSlug)) {
+      const dateTag = new Date(now).toISOString().slice(0, 10).replace(/-/g, '');
+      newSlug = `${primaryVm.slug}-${dateTag}`;
+    }
+
+    this.sql.exec('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', settingKey, newSlug);
+    const res = await this.dispatchJob({
+      jobType: 'migrate_vm',
+      targetId: primaryVm.slug,
+      deviceId: clientDevice.id,
+      extraParams: { oldSlug: primaryVm.slug, newSlug },
+    });
+    if (res.ok) {
+      await this.emitAlert(
+        'vm_expiring',
+        `Auto-Migration Started: ${primaryVm.slug} -> ${newSlug}`,
+        `VM '${primaryVm.slug}' has <= 1 day left before 30-day expiry. Migrating automatically to '${newSlug}'.`
+      );
     }
   }
 
@@ -1305,6 +1429,7 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
         encryptedBundle?: string;
       };
       if (body.active) this.sql.exec('UPDATE agy_accounts SET active = 0');
+      this.sql.exec('DELETE FROM deleted_agy_accounts WHERE name = ?', name);
       this.sql.exec(
         `INSERT INTO agy_accounts (name, label, active, updated_at, file_count, encrypted_bundle)
          VALUES (?, ?, ?, ?, ?, ?)
@@ -1328,6 +1453,12 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
     if (path.startsWith('/internal/accounts/') && request.method === 'DELETE') {
       const name = decodeURIComponent(path.split('/')[3]!);
       this.sql.exec('DELETE FROM agy_accounts WHERE name = ?', name);
+      this.sql.exec('INSERT OR REPLACE INTO deleted_agy_accounts (name, deleted_at) VALUES (?, ?)', name, this.nowIso());
+      for (const dev of this.listDevices()) {
+        if (dev.status !== 'offline') {
+          this.sendToAgent(dev.id, { type: 'account:delete', name });
+        }
+      }
       this.broadcastUi(this.buildStateSnapshot());
       return Response.json({ ok: true });
     }
