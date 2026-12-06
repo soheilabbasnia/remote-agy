@@ -58,6 +58,80 @@ export async function inspectGitProject(dir: string): Promise<GitInspection> {
   };
 }
 
+function isFetchFirstOrRejected(res: { stdout: string; stderr: string }): boolean {
+  const combined = `${res.stderr}\n${res.stdout}`;
+  return /fetch first|non-fast-forward|updates were rejected|\[rejected\]/i.test(combined);
+}
+
+async function stashIfDirty(
+  dir: string,
+  onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void,
+  signal?: AbortSignal
+): Promise<boolean> {
+  const statusRes = await execCmd('git', ['-C', dir, 'status', '--porcelain', '-z'], { signal });
+  const parsed = parseGitPorcelainZ(statusRes.stdout);
+  if (!parsed.isDirty) return false;
+  onLine?.('system', `[git] Stashing ${parsed.entries.length} uncommitted changes...`);
+  const stashRes = await execCmd('git', ['-C', dir, 'stash', 'push', '-u', '-m', 'ragy-auto-stash'], {
+    onLine,
+    signal,
+  });
+  return stashRes.exitCode === 0;
+}
+
+async function popStashOrThrow(
+  dir: string,
+  projectName: string,
+  onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const popRes = await execCmd('git', ['-C', dir, 'stash', 'pop'], { onLine, signal });
+  if (popRes.exitCode !== 0) {
+    throw new RagyError({
+      code: 'ERR_GIT_CONFLICT',
+      message: `Stash pop resulted in conflicts in '${projectName}'.`,
+      remediation: `Run 'git -C ${dir} status' and resolve conflicts manually.`,
+    });
+  }
+}
+
+async function rebaseOntoOrigin(
+  dir: string,
+  branch: string,
+  projectName: string,
+  onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const fetchRes = await execCmd('git', ['-C', dir, 'fetch', 'origin', branch], { onLine, signal });
+  if (fetchRes.exitCode !== 0) {
+    throw new RagyError({
+      code: 'ERR_GIT_CONFLICT',
+      message: `Failed to fetch '${projectName}' from origin/${branch}.`,
+      remediation: 'Verify GitHub authentication (`gh auth status` / SSH key) and network connectivity.',
+    });
+  }
+
+  const stashed = await stashIfDirty(dir, onLine, signal);
+  const rebaseRes = await execCmd('git', ['-C', dir, 'rebase', `origin/${branch}`], { onLine, signal });
+
+  if (rebaseRes.exitCode !== 0) {
+    onLine?.('stderr', `[git] Rebase conflict in '${projectName}'; aborting rebase to keep working tree clean...`);
+    await execCmd('git', ['-C', dir, 'rebase', '--abort'], { onLine, signal }).catch(() => {});
+    if (stashed) {
+      await execCmd('git', ['-C', dir, 'stash', 'pop'], { onLine, signal }).catch(() => {});
+    }
+    throw new RagyError({
+      code: 'ERR_GIT_CONFLICT',
+      message: `Rebase conflict while syncing '${projectName}' with origin/${branch}.`,
+      remediation: `Resolve conflicts manually in '${dir}' and re-run sync.`,
+    });
+  }
+
+  if (stashed) {
+    await popStashOrThrow(dir, projectName, onLine, signal);
+  }
+}
+
 export async function syncGitProject(params: {
   project: Project;
   direction: 'push' | 'pull' | 'sync';
@@ -143,39 +217,19 @@ export async function syncGitProject(params: {
       }
 
       if (!dryRun) {
-        let stashed = false;
-        if (info.status.isDirty) {
-          onLine?.('system', `[git] Stashing ${info.status.entries.length} uncommitted changes before fast-forward merge...`);
-          const stashRes = await execCmd(
-            'git',
-            ['-C', dir, 'stash', 'push', '-u', '-m', 'ragy-auto-stash'],
-            { onLine, signal }
-          );
-          stashed = stashRes.exitCode === 0;
-        }
-
+        const stashed = await stashIfDirty(dir, onLine, signal);
         const mergeRes = await execCmd('git', ['-C', dir, 'merge', '--ff-only', `origin/${branch}`], {
           onLine,
           signal,
         });
 
         if (stashed) {
-          const popRes = await execCmd('git', ['-C', dir, 'stash', 'pop'], { onLine, signal });
-          if (popRes.exitCode !== 0) {
-            throw new RagyError({
-              code: 'ERR_GIT_CONFLICT',
-              message: `Stash pop resulted in conflicts in '${project.name}'.`,
-              remediation: `Run 'git -C ${dir} status' and resolve conflicts manually.`,
-            });
-          }
+          await popStashOrThrow(dir, project.name, onLine, signal);
         }
 
         if (mergeRes.exitCode !== 0) {
-          throw new RagyError({
-            code: 'ERR_GIT_CONFLICT',
-            message: `Cannot fast-forward '${project.name}' to origin/${branch}. Branches have diverged.`,
-            remediation: `Run 'git -C ${dir} pull --rebase' manually to reconcile diverged commits.`,
-          });
+          onLine?.('system', `[git] Branches diverged for '${project.name}' — rebasing onto origin/${branch}...`);
+          await rebaseOntoOrigin(dir, branch, project.name, onLine, signal);
         }
       }
     }
@@ -191,11 +245,27 @@ export async function syncGitProject(params: {
     if (!dryRun) {
       const pushRes = await execCmd('git', ['-C', dir, 'push', 'origin', branch], { onLine, signal });
       if (pushRes.exitCode !== 0) {
-        throw new RagyError({
-          code: 'ERR_GIT_CONFLICT',
-          message: `Failed to push '${project.name}' to origin/${branch}.`,
-          remediation: 'Verify GitHub authentication (`gh auth status` / SSH key) and remote branch state.',
-        });
+        if (isFetchFirstOrRejected(pushRes)) {
+          onLine?.(
+            'system',
+            `[git] Push to origin/${branch} rejected (fetch first / non-fast-forward). Fetching, rebasing, and retrying...`
+          );
+          await rebaseOntoOrigin(dir, branch, project.name, onLine, signal);
+          const retryRes = await execCmd('git', ['-C', dir, 'push', 'origin', branch], { onLine, signal });
+          if (retryRes.exitCode !== 0) {
+            throw new RagyError({
+              code: 'ERR_GIT_CONFLICT',
+              message: `Failed to push '${project.name}' to origin/${branch} after rebase.`,
+              remediation: 'Verify GitHub authentication (`gh auth status` / SSH key) and remote branch state.',
+            });
+          }
+        } else {
+          throw new RagyError({
+            code: 'ERR_GIT_CONFLICT',
+            message: `Failed to push '${project.name}' to origin/${branch}.`,
+            remediation: 'Verify GitHub authentication (`gh auth status` / SSH key) and remote branch state.',
+          });
+        }
       }
     } else {
       onLine?.('system', `[dry-run] Would push ${project.name} -> origin/${branch}`);

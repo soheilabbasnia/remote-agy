@@ -328,4 +328,346 @@ print("IDE_VM_FILE_EXISTS:", os.path.isfile(ide_vm_db))
     expect(out).toContain("CLI_VM: ('Sevenstyle Website Feature Comparison', '')");
     expect(out).toContain('IDE_VM_FILE_EXISTS: True');
   });
+
+  it('rebuilds agyhub_summaries_proto.pb with field 2 file_mtimes and recovers raw_summary from CLI store', async () => {
+    const geminiDir = path.join(tmpHome, '.gemini');
+    const ideDir = path.join(geminiDir, 'antigravity');
+    const cliDir = path.join(geminiDir, 'antigravity-cli');
+    await fs.mkdir(path.join(ideDir, 'conversations'), { recursive: true });
+    await fs.mkdir(path.join(cliDir, 'conversations'), { recursive: true });
+
+    const { bridgeIdeAndCli } = await import('../gemini-sync.js');
+    const ideSummaries = path.join(ideDir, 'conversation_summaries.db');
+    const cliSummaries = path.join(cliDir, 'conversation_summaries.db');
+    const ideChatDb = path.join(ideDir, 'conversations', 'chat-reconciled.db');
+
+    await runPy(
+      `
+import sqlite3, sys
+ide_s, cli_s, chat_db = sys.argv[1], sys.argv[2], sys.argv[3]
+
+c1 = sqlite3.connect(ide_s)
+c1.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, source TEXT, last_modified_time TEXT, raw_summary BLOB)")
+c1.execute("INSERT INTO conversation_summaries VALUES ('chat-reconciled', '', 'p1', '[]', 50, 'CORTEX_TRAJECTORY_SOURCE_CLI', '2026-12-06 10:30:00', ?)", (b'bad-cli-raw',))
+c1.commit()
+c1.close()
+
+c2 = sqlite3.connect(cli_s)
+c2.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, source TEXT, last_modified_time TEXT, raw_summary BLOB)")
+c2.execute("INSERT INTO conversation_summaries VALUES ('chat-reconciled', '', 'p1', '[]', 50, '', '2026-12-06 10:30:00', ?)", (b'good-ide-raw',))
+c2.commit()
+c2.close()
+
+c3 = sqlite3.connect(chat_db)
+c3.execute("CREATE TABLE messages (id INT PRIMARY KEY)")
+c3.commit()
+c3.close()
+`,
+      ideSummaries,
+      cliSummaries,
+      ideChatDb
+    );
+
+    await bridgeIdeAndCli();
+
+    const out = await runPy(
+      `
+import sqlite3, sys, os
+ide_s, proto_p, chat_db = sys.argv[1], sys.argv[2], sys.argv[3]
+
+c = sqlite3.connect(ide_s)
+row = c.execute("SELECT title, source, raw_summary FROM conversation_summaries WHERE conversation_id='chat-reconciled'").fetchone()
+c.close()
+print("ROW:", row[0], row[1], bytes(row[2]))
+
+def read_varint(b, i):
+    res = 0; shift = 0
+    while True:
+        byte = b[i]; i += 1
+        res |= (byte & 0x7f) << shift
+        if not (byte & 0x80): return res, i
+        shift += 7
+
+data = open(proto_p, 'rb').read()
+i = 0; f1 = []; f2 = []
+while i < len(data):
+    tag = data[i]; i += 1
+    ln, i = read_varint(data, i)
+    entry = data[i:i+ln]; i += ln
+    if tag == 0x0a: f1.append(entry)
+    elif tag == 0x12: f2.append(entry)
+
+expected_mtime = int(os.stat(chat_db).st_mtime)
+print("F1_COUNT:", len(f1), "F2_COUNT:", len(f2), "HAS_MTIME:", f2[0].endswith(b'\\x10' + bytes([expected_mtime & 0x7f]) if expected_mtime < 128 else b''))
+print("F2_CONTAINS_CID:", b'chat-reconciled' in f2[0])
+`,
+      ideSummaries,
+      path.join(ideDir, 'agyhub_summaries_proto.pb'),
+      ideChatDb
+    );
+
+    expect(out).toContain("ROW:   b'good-ide-raw'");
+    expect(out).toContain('F1_COUNT: 1 F2_COUNT: 1');
+    expect(out).toContain('F2_CONTAINS_CID: True');
+  });
+
+  it('dynamically remaps foreign home workspace_uris to local os.homedir() on pullGeminiState', async () => {
+    const ideDir = path.join(tmpHome, '.gemini', 'antigravity');
+    await fs.mkdir(ideDir, { recursive: true });
+    const ideSummaries = path.join(ideDir, 'conversation_summaries.db');
+
+    await runPy(
+      `
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, source TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, last_modified_time TEXT, raw_summary BLOB)")
+conn.commit()
+conn.close()
+`,
+      ideSummaries
+    );
+
+    mockResticRestore.mockImplementation(async (opts: { targetDir: string }) => {
+      const stageCli = path.join(opts.targetDir, 'antigravity-cli');
+      await fs.mkdir(stageCli, { recursive: true });
+      await runPy(
+        `
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, source TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, last_modified_time TEXT, raw_summary BLOB)")
+conn.execute("INSERT INTO conversation_summaries VALUES ('vm-chat-ws', 'VM Workspace Chat', '', 'p1', '[\\"file:///home/ubuntu/Projects/app\\"]', 4, '2026-12-06 12:00:00', X'0102')")
+conn.execute("INSERT INTO conversation_summaries VALUES ('vm-chat-root', 'VM Root Chat', '', 'p1', '[\\"file:///home/ubuntu\\"]', 2, '2026-12-06 11:00:00', X'0102')")
+conn.commit()
+conn.close()
+`,
+        path.join(stageCli, 'conversation_summaries.db')
+      );
+    });
+
+    await pullGeminiState({
+      bucket: dummyBucket,
+      resticPassword: 'pw',
+    });
+
+    const out = await runPy(
+      `
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+for r in conn.execute("SELECT conversation_id, workspace_uris FROM conversation_summaries ORDER BY conversation_id").fetchall():
+    print(r[0], r[1])
+conn.close()
+`,
+      ideSummaries
+    );
+
+    const normalizedHome = tmpHome.replace(/\\/g, '/');
+    expect(out).toContain(`vm-chat-root ["file://${normalizedHome}"]`);
+    expect(out).toContain(`vm-chat-ws ["file://${normalizedHome}/Projects/app"]`);
+  });
+
+  it('transfers multi-project chats (AtreMashhad, SevenStyle, chrono), strips f20 CLI tag & remaps raw_summary + pathMappings, and updates brain/', async () => {
+    const ideDir = path.join(tmpHome, '.gemini', 'antigravity');
+    const ideConvDir = path.join(ideDir, 'conversations');
+    const ideBrainChrono = path.join(ideDir, 'brain', 'chrono-chat-1');
+    const ideBrainProtected = path.join(ideDir, 'brain', 'local-ragy-1');
+    await fs.mkdir(ideConvDir, { recursive: true });
+    await fs.mkdir(ideBrainChrono, { recursive: true });
+    await fs.mkdir(ideBrainProtected, { recursive: true });
+
+    const ideSummaries = path.join(ideDir, 'conversation_summaries.db');
+    const localChronoDb = path.join(ideConvDir, 'chrono-chat-1.db');
+    const localChronoTask = path.join(ideBrainChrono, 'task.md');
+    const localProtectedTask = path.join(ideBrainProtected, 'task.md');
+
+    await fs.writeFile(localChronoTask, 'old chrono task');
+    await fs.writeFile(localProtectedTask, 'protected local task');
+    const oldTime = new Date(Date.now() - 60_000);
+    await fs.utimes(localChronoTask, oldTime, oldTime);
+
+    await runPy(
+      `
+import sqlite3, sys
+s_db, c_db = sys.argv[1], sys.argv[2]
+c1 = sqlite3.connect(s_db)
+c1.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, source TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, last_modified_time TEXT, raw_summary BLOB)")
+c1.execute("INSERT INTO conversation_summaries VALUES ('local-ragy-1', 'Local Ragy', '', 'p-ragy', '[\\"file:///home/soheil/Projects/remote-agy\\"]', 10, '2026-12-06 08:00:00+00:00', X'0102')")
+c1.execute("INSERT INTO conversation_summaries VALUES ('chrono-chat-1', '', 'CORTEX_TRAJECTORY_SOURCE_CLI', 'p-chrono', '[\\"file:///home/ubuntu/Projects/chrono\\"]', 20, '2026-12-06 09:00:00+00:00', X'')")
+c1.commit()
+c1.close()
+
+c2 = sqlite3.connect(c_db)
+c2.execute("CREATE TABLE messages (id INT PRIMARY KEY, body TEXT)")
+c2.execute("INSERT INTO messages VALUES (1, 'older chrono msg')")
+c2.commit()
+c2.close()
+`,
+      ideSummaries,
+      localChronoDb
+    );
+
+    // Simulate local WAL checkpoint touching localChronoDb mtime to future/now
+    const nowTime = new Date(Date.now() + 5_000);
+    await fs.utimes(localChronoDb, nowTime, nowTime);
+
+    mockResticRestore.mockImplementation(async ({ targetDir }: { targetDir: string }) => {
+      const stageCli = path.join(targetDir, 'antigravity-cli');
+      const stageConv = path.join(stageCli, 'conversations');
+      const stageBrainChrono = path.join(stageCli, 'brain', 'chrono-chat-1');
+      const stageBrainAtre = path.join(stageCli, 'brain', 'atre-chat-1');
+      const stageBrainProtected = path.join(stageCli, 'brain', 'local-ragy-1');
+      await fs.mkdir(stageConv, { recursive: true });
+      await fs.mkdir(stageBrainChrono, { recursive: true });
+      await fs.mkdir(stageBrainAtre, { recursive: true });
+      await fs.mkdir(stageBrainProtected, { recursive: true });
+
+      await fs.writeFile(path.join(stageBrainChrono, 'task.md'), 'updated chrono task from server');
+      await fs.writeFile(path.join(stageBrainAtre, 'walkthrough.md'), 'atre walkthrough');
+      await fs.writeFile(path.join(stageBrainProtected, 'task.md'), 'stale server task');
+
+      await runPy(
+        `
+import sqlite3, sys
+
+def varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7f
+        n >>= 7
+        if n: out.append(b | 0x80)
+        else: out.append(b); break
+    return bytes(out)
+
+def pb_str(fn, s):
+    b = s.encode('utf-8')
+    return varint((fn << 3) | 2) + varint(len(b)) + b
+
+def pb_msg(fn, body):
+    return varint((fn << 3) | 2) + varint(len(body)) + body
+
+def pb_varint(fn, v):
+    return varint((fn << 3) | 0) + varint(v)
+
+def make_raw(title, ws_uri, pid, cli_source=True):
+    f9 = pb_str(1, ws_uri) + pb_str(2, ws_uri)
+    f17 = pb_msg(1, f9) + pb_str(7, ws_uri + '/') + pb_str(18, pid)
+    raw = pb_str(1, title) + pb_msg(9, f9) + pb_msg(17, f17)
+    if cli_source:
+        raw += pb_varint(20, 17)
+    return raw
+
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, source TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, last_modified_time TEXT, raw_summary BLOB)")
+conn.execute("INSERT INTO conversation_summaries VALUES ('chrono-chat-1', '', 'CORTEX_TRAJECTORY_SOURCE_CLI', 'p-chrono', '[\\"file:///home/ubuntu/Projects/chrono\\"]', 45, '2026-12-06T10:00:00Z', ?)", (make_raw('Chrono Fix', 'file:///home/ubuntu/Projects/chrono', 'p-chrono', True),))
+conn.execute("INSERT INTO conversation_summaries VALUES ('atre-chat-1', '', 'CORTEX_TRAJECTORY_SOURCE_CLI', 'p-atre', '[\\"file:///home/ubuntu/projects/AtreMashhad\\"]', 80, '2026-12-06 11:00:00+00:00', ?)", (make_raw('AtreMashhad SEO', 'file:///home/ubuntu/projects/AtreMashhad', 'p-atre', True),))
+conn.execute("INSERT INTO conversation_summaries VALUES ('seven-chat-1', 'SevenStyle Sync', '', 'p-seven', '[\\"file:///home/ubuntu/Projects/new-sevenstyle\\"]', 120, '2026-12-06 12:00:00+00:00', ?)", (make_raw('SevenStyle Sync', 'file:///home/ubuntu/Projects/new-sevenstyle', 'p-seven', False),))
+conn.commit()
+conn.close()
+
+for path_db, msg in [(sys.argv[2], 'updated chrono msg from server'), (sys.argv[3], 'atre msg'), (sys.argv[4], 'seven msg')]:
+    c = sqlite3.connect(path_db)
+    c.execute("CREATE TABLE messages (id INT PRIMARY KEY, body TEXT)")
+    c.execute("INSERT INTO messages VALUES (1, ?)", (msg,))
+    c.commit()
+    c.close()
+`,
+        path.join(stageCli, 'conversation_summaries.db'),
+        path.join(stageConv, 'chrono-chat-1.db'),
+        path.join(stageConv, 'atre-chat-1.db'),
+        path.join(stageConv, 'seven-chat-1.db')
+      );
+
+      // Make server chrono db mtime older than localChronoDb to verify newerIds overrides mtime
+      await fs.utimes(path.join(stageConv, 'chrono-chat-1.db'), oldTime, oldTime);
+    });
+
+    await pullGeminiState({
+      bucket: dummyBucket,
+      resticPassword: 'pw',
+      preserveWorkspaces: ['remote-agy'],
+      pathMappings: [{ from: '/home/ubuntu/projects/AtreMashhad', to: '/mnt/dream_drive/Work/AtreMashhad' }],
+    });
+
+    const out = await runPy(
+      `
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+for r in c.execute("SELECT conversation_id, source, workspace_uris, step_count, raw_summary FROM conversation_summaries ORDER BY conversation_id").fetchall():
+    raw = bytes(r[4] or b'')
+    has_f20 = b'\\xa0\\x01\\x11' in raw
+    has_atre_local = b'file:///mnt/dream_drive/Work/AtreMashhad' in raw
+    has_ubuntu = b'home/ubuntu' in raw
+    print(f"{r[0]}|src={r[1]!r}|ws={r[2]}|steps={r[3]}|f20={has_f20}|atre_local={has_atre_local}|ubuntu={has_ubuntu}")
+c.close()
+
+c_chrono = sqlite3.connect(sys.argv[2])
+print("CHRONO_MSG:", c_chrono.execute("SELECT body FROM messages WHERE id=1").fetchone()[0])
+c_chrono.close()
+
+proto = open(sys.argv[3], 'rb').read()
+print("PROTO_HAS_ATRE_LOCAL:", b'file:///mnt/dream_drive/Work/AtreMashhad' in proto)
+print("PROTO_HAS_UBUNTU:", b'home/ubuntu' in proto)
+`,
+      ideSummaries,
+      localChronoDb,
+      path.join(ideDir, 'agyhub_summaries_proto.pb')
+    );
+
+    const normalizedHome = tmpHome.replace(/\\/g, '/');
+    expect(out).toContain(`atre-chat-1|src=''|ws=["file:///mnt/dream_drive/Work/AtreMashhad"]|steps=80|f20=False|atre_local=True|ubuntu=False`);
+    expect(out).toContain(`chrono-chat-1|src=''|ws=["file://${normalizedHome}/Projects/chrono"]|steps=45|f20=False|atre_local=False|ubuntu=False`);
+    expect(out).toContain(`seven-chat-1|src=''|ws=["file://${normalizedHome}/Projects/new-sevenstyle"]|steps=120|f20=False|atre_local=False|ubuntu=False`);
+    expect(out).toContain('CHRONO_MSG: updated chrono msg from server');
+    expect(out).toContain('PROTO_HAS_ATRE_LOCAL: True');
+    expect(out).toContain('PROTO_HAS_UBUNTU: False');
+
+    expect(await fs.readFile(localChronoTask, 'utf8')).toBe('updated chrono task from server');
+    expect(await fs.readFile(path.join(ideDir, 'brain', 'atre-chat-1', 'walkthrough.md'), 'utf8')).toBe('atre walkthrough');
+    expect(await fs.readFile(localProtectedTask, 'utf8')).toBe('protected local task');
+  });
+
+  it('normalizes workspace_uris, strips CLI source, and builds proto even on a fresh client without local DB', async () => {
+    const ideDir = path.join(tmpHome, '.gemini', 'antigravity');
+
+    mockResticRestore.mockImplementation(async ({ targetDir }: { targetDir: string }) => {
+      const stageIde = path.join(targetDir, 'antigravity');
+      await fs.mkdir(path.join(stageIde, 'conversations'), { recursive: true });
+      await runPy(
+        `
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, source TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, last_modified_time TEXT, raw_summary BLOB)")
+conn.execute("INSERT INTO conversation_summaries VALUES ('fresh-1', '', 'CORTEX_TRAJECTORY_SOURCE_CLI', 'p1', '[\\"file:///home/ubuntu/Projects/chrono\\"]', 5, '2026-12-06 10:00:00+00:00', X'0a0548656c6c6fa00111')")
+conn.commit()
+conn.close()
+`,
+        path.join(stageIde, 'conversation_summaries.db')
+      );
+    });
+
+    await pullGeminiState({
+      bucket: dummyBucket,
+      resticPassword: 'pw',
+    });
+
+    const out = await runPy(
+      `
+import sqlite3, sys, os
+c = sqlite3.connect(sys.argv[1])
+row = c.execute("SELECT source, workspace_uris, raw_summary FROM conversation_summaries WHERE conversation_id='fresh-1'").fetchone()
+c.close()
+print("SRC:", repr(row[0]))
+print("WS:", row[1])
+print("F20_STRIPPED:", b'\\xa0\\x01\\x11' not in bytes(row[2]))
+print("PROTO_EXISTS:", os.path.isfile(sys.argv[2]))
+`,
+      path.join(ideDir, 'conversation_summaries.db'),
+      path.join(ideDir, 'agyhub_summaries_proto.pb')
+    );
+
+    const normalizedHome = tmpHome.replace(/\\/g, '/');
+    expect(out).toContain("SRC: ''");
+    expect(out).toContain(`WS: ["file://${normalizedHome}/Projects/chrono"]`);
+    expect(out).toContain('F20_STRIPPED: True');
+    expect(out).toContain('PROTO_EXISTS: True');
+  });
 });

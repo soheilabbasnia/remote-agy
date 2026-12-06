@@ -102,10 +102,7 @@ export function OverviewView({
 
           <button
             type="button"
-            onClick={() => {
-              const client = devices.find((d) => d.role === 'client' && d.status !== 'offline');
-              onDispatchJob('pull', undefined, undefined, client?.id);
-            }}
+            onClick={() => onDispatchJob('sync_all')}
             className="px-3.5 py-2 text-sm font-medium rounded border transition-colors"
             style={{
               backgroundColor: 'var(--btn-sec-bg)',

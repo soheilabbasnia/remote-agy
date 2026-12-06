@@ -31,7 +31,7 @@ import {
   withFileLock,
   writeLocalConfig,
 } from './config.js';
-import { discoverEnvFiles, sealEnvFile, unsealEnvBlob, writeRestoredEnvFile } from './env-vault.js';
+import { discoverEnvFiles, sealEnvFile, syncProjectEnvFiles, unsealEnvBlob, writeRestoredEnvFile } from './env-vault.js';
 import { commandExists, execCmd } from './exec.js';
 import { pullGeminiState, pushGeminiState } from './gemini-sync.js';
 import { syncFolderProject, syncGitProject } from './git-sync.js';
@@ -468,7 +468,7 @@ export class RagyDaemon {
                   project: effectiveProject,
                   bucket: b,
                   resticPassword: resticPass,
-                  direction: direction === 'pull' ? 'pull' : 'push',
+                  direction: direction === 'pull' || (direction === 'sync' && identity?.role === 'client') ? 'pull' : 'push',
                   largeFileThresholdMB: cfg.largeFileThresholdMB,
                   dryRun: msg.dryRun,
                   force: msg.force,
@@ -478,50 +478,34 @@ export class RagyDaemon {
               }
 
               if (identity && cfg.vaultMasterKey && !msg.dryRun) {
-                if (direction === 'push' || direction === 'sync') {
-                  const files = await discoverEnvFiles(projectDir, p.envFiles);
-                  for (const fn of files) {
-                    const blob = await sealEnvFile({
-                      projectId: p.id,
-                      projectDir,
-                      filename: fn,
-                      vaultMasterKey: cfg.vaultMasterKey,
-                      deviceId: identity.deviceId,
-                    });
-                    await fetch(`${identity.workerUrl.replace(/\/$/, '')}/api/env/${p.id}`, {
-                      method: 'PUT',
-                      headers: {
-                        'Content-Type': 'application/json',
-                        Authorization: `Bearer ${identity.deviceToken}`,
-                      },
-                      body: JSON.stringify(blob),
-                    });
-                  }
-                } else {
-                  const envRes = await fetch(`${identity.workerUrl.replace(/\/$/, '')}/api/env/${p.id}`, {
-                    headers: { Authorization: `Bearer ${identity.deviceToken}` },
-                  });
-                  if (envRes.ok) {
-                    const { blobs } = (await envRes.json()) as { blobs: Array<Parameters<typeof unsealEnvBlob>[0]> };
-                    for (const b of blobs) {
-                      const plain = await unsealEnvBlob(b, cfg.vaultMasterKey);
-                      await writeRestoredEnvFile(projectDir, b.filename, plain);
-                    }
-                  }
-                }
+                await syncProjectEnvFiles({
+                  project: p,
+                  projectDir,
+                  direction,
+                  role: identity.role,
+                  workerUrl: identity.workerUrl,
+                  deviceToken: identity.deviceToken,
+                  deviceId: identity.deviceId,
+                  vaultMasterKey: cfg.vaultMasterKey,
+                  onLine,
+                });
               }
               } catch (err) {
-                if (direction === 'pull') {
-                  const errMsg = err instanceof Error ? err.message : String(err);
-                  onLine('stderr', `[!] Failed to pull project '${p.name}': ${errMsg}`);
-                  continue;
-                }
-                throw err;
+                const errMsg = err instanceof Error ? err.message : String(err);
+                onLine('stderr', `[!] Failed to ${direction} project '${p.name}': ${errMsg}`);
+                continue;
               }
             }
 
             if (!msg.targetId) {
               const includeGemini = msg.params?.includeGemini;
+              const pathMappings = projects
+                .filter((p) => p.vmPath && p.localPath && p.vmPath !== p.localPath)
+                .map((p) =>
+                  identity?.role === 'vm'
+                    ? { from: p.localPath, to: p.vmPath! }
+                    : { from: p.vmPath!, to: p.localPath }
+                );
               if (buckets.length === 0) {
                 onLine('system', '[gemini] Skipping ~/.gemini Restic snapshot (no storage bucket configured yet).');
               } else if (identity?.role === 'client') {
@@ -532,6 +516,7 @@ export class RagyDaemon {
                     resticPassword: resticPass,
                     dryRun: msg.dryRun,
                     preserveWorkspaces: cfg.preserveWorkspaces,
+                    pathMappings,
                     onLine,
                     signal: controller.signal,
                   });
@@ -554,6 +539,7 @@ export class RagyDaemon {
                     resticPassword: resticPass,
                     dryRun: msg.dryRun,
                     preserveWorkspaces: cfg.preserveWorkspaces,
+                    pathMappings,
                     onLine,
                     signal: controller.signal,
                   });
@@ -656,12 +642,20 @@ export class RagyDaemon {
           }
 
           case 'snapshot_restore': {
+            const pathMappings = projects
+              .filter((p) => p.vmPath && p.localPath && p.vmPath !== p.localPath)
+              .map((p) =>
+                identity?.role === 'vm'
+                  ? { from: p.localPath, to: p.vmPath! }
+                  : { from: p.vmPath!, to: p.localPath }
+              );
             await pullGeminiState({
               bucket: getPrimaryBucket(),
               resticPassword: resticPass,
               snapshotId: msg.targetId,
               dryRun: msg.dryRun,
               preserveWorkspaces: cfg.preserveWorkspaces,
+              pathMappings,
               onLine,
               signal: controller.signal,
             });

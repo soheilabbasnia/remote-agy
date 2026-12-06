@@ -30,7 +30,7 @@ import {
 } from './config.js';
 import { RagyDaemon } from './daemon.js';
 import { runDoctor } from './doctor.js';
-import { diffEnvContent, discoverEnvFiles, sealEnvFile, unsealEnvBlob, writeRestoredEnvFile } from './env-vault.js';
+import { diffEnvContent, discoverEnvFiles, sealEnvFile, syncProjectEnvFiles, unsealEnvBlob, writeRestoredEnvFile } from './env-vault.js';
 import { execCmd } from './exec.js';
 import { pullGeminiState, pushGeminiState } from './gemini-sync.js';
 import { inspectGitProject, syncFolderProject, syncGitProject } from './git-sync.js';
@@ -497,8 +497,16 @@ async function runCliSync(direction: 'sync' | 'push' | 'pull') {
     if (!gOpts.json) process.stdout.write(`  ${line}\n`);
   };
 
+  const protectedSet = new Set((cfg.preserveWorkspaces ?? []).map((w) => w.toLowerCase()));
   for (const p of projects) {
     const projectDir = identity?.role === 'vm' ? (p.vmPath || p.localPath) : p.localPath;
+    if (
+      protectedSet.has(p.name.toLowerCase()) ||
+      protectedSet.has(path.basename(projectDir).toLowerCase())
+    ) {
+      onLine('system', `[protect] Skipping protected local workspace '${p.name}' (${projectDir}).`);
+      continue;
+    }
     const effectiveProject = projectDir === p.localPath ? p : { ...p, localPath: projectDir };
     try {
       if (p.type === 'git') {
@@ -525,25 +533,51 @@ async function runCliSync(direction: 'sync' | 'push' | 'pull') {
           project: effectiveProject,
           bucket: b,
           resticPassword: resticPass,
-          direction: direction === 'pull' ? 'pull' : 'push',
+          direction: direction === 'pull' || (direction === 'sync' && identity?.role === 'client') ? 'pull' : 'push',
           largeFileThresholdMB: cfg.largeFileThresholdMB,
           dryRun: gOpts.dryRun,
           force: gOpts.force,
           onLine,
         });
       }
-    } catch (err) {
-      if (direction === 'pull') {
-        const msg = err instanceof Error ? err.message : String(err);
-        onLine('stderr', `[!] Failed to pull project '${p.name}': ${msg}`);
-        continue;
+
+      if (identity && cfg.vaultMasterKey && !gOpts.dryRun) {
+        await syncProjectEnvFiles({
+          project: p,
+          projectDir,
+          direction,
+          role: identity.role,
+          workerUrl: identity.workerUrl,
+          deviceToken: identity.deviceToken,
+          deviceId: identity.deviceId,
+          vaultMasterKey: cfg.vaultMasterKey,
+          onLine,
+        });
       }
-      throw err;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onLine('stderr', `[!] Failed to ${direction} project '${p.name}': ${msg}`);
+      continue;
     }
   }
 
-  if (direction === 'pull') {
-    await pullGeminiState({ bucket: primary, resticPassword: resticPass, dryRun: gOpts.dryRun, onLine });
+  const pathMappings = projects
+    .filter((p) => p.vmPath && p.localPath && p.vmPath !== p.localPath)
+    .map((p) =>
+      identity?.role === 'vm'
+        ? { from: p.localPath, to: p.vmPath! }
+        : { from: p.vmPath!, to: p.localPath }
+    );
+
+  if (direction === 'pull' || (direction === 'sync' && identity?.role === 'client')) {
+    await pullGeminiState({
+      bucket: primary,
+      resticPassword: resticPass,
+      dryRun: gOpts.dryRun,
+      preserveWorkspaces: cfg.preserveWorkspaces,
+      pathMappings,
+      onLine,
+    });
     if (!gOpts.dryRun && identity?.role === 'vm') {
       await restartAgyTmux(onLine);
     }

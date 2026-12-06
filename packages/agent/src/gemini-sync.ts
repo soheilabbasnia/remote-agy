@@ -9,10 +9,16 @@ export function getGeminiDir(): string {
   return path.join(os.homedir(), '.gemini');
 }
 
+export interface WorkspacePathMapping {
+  from: string;
+  to: string;
+}
+
 export async function pushGeminiState(params: {
   bucket: R2BucketCredentials;
   resticPassword: string;
   dryRun?: boolean;
+  pathMappings?: WorkspacePathMapping[];
   onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void;
   signal?: AbortSignal;
 }): Promise<void> {
@@ -22,7 +28,7 @@ export async function pushGeminiState(params: {
     // Flush SQLite WAL frames into main .db files before restic backup (which excludes *.db-wal/*.db-shm).
     await checkpointGeminiSqliteDbs(geminiDir);
     // Keep IDE and CLI conversation stores aligned before pushing so both Desktop and Web/CLI see all chats.
-    await bridgeIdeAndCli(params.onLine);
+    await bridgeIdeAndCli(params.onLine, params.pathMappings);
     await checkpointGeminiSqliteDbs(geminiDir);
   }
   await resticBackup({
@@ -43,6 +49,7 @@ export async function pullGeminiState(params: {
   snapshotId?: string;
   dryRun?: boolean;
   preserveWorkspaces?: string[];
+  pathMappings?: WorkspacePathMapping[];
   onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void;
   signal?: AbortSignal;
 }): Promise<void> {
@@ -55,6 +62,7 @@ export async function pullGeminiState(params: {
   await checkpointGeminiSqliteDbs(geminiDir);
 
   const preserveList = params.preserveWorkspaces?.filter(Boolean) ?? [];
+  const pathMappings = params.pathMappings ?? [];
   // Persistent staging dir lets Restic skip unchanged files across pulls instead of re-downloading hundreds of MB.
   const stageDir = path.join(os.homedir(), '.ragy', 'gemini-stage');
   await fs.mkdir(stageDir, { recursive: true });
@@ -70,10 +78,47 @@ export async function pullGeminiState(params: {
     signal: params.signal,
   });
   await cleanStaleWalFiles(stageDir);
-  await mergeStagedGeminiIntoLocal(geminiDir, stageDir, preserveList, params.onLine);
+  const stoppedLs = await stopAntigravityLanguageServer(params.onLine);
+  await mergeStagedGeminiIntoLocal(geminiDir, stageDir, preserveList, pathMappings, params.onLine);
 
-  await bridgeIdeAndCli(params.onLine);
+  await bridgeIdeAndCli(params.onLine, pathMappings, preserveList);
   await checkpointGeminiSqliteDbs(geminiDir);
+  if (stoppedLs) {
+    params.onLine?.(
+      'system',
+      '[gemini] Synced chats & brain ready on disk. Reload Antigravity IDE window if it was open during sync.'
+    );
+  }
+}
+
+async function stopAntigravityLanguageServer(
+  onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void
+): Promise<boolean> {
+  if (process.env.VITEST || process.platform === 'win32') return false;
+  const pattern = 'language_server.*--app_data_dir antigravity';
+  const check = await execCmd('pgrep', ['-f', pattern]).catch(() => ({ exitCode: 1, stdout: '' }));
+  if (check.exitCode !== 0 || !check.stdout.trim()) return false;
+
+  onLine?.('system', '[gemini] Stopping Antigravity GUI language_server so synced chats are not overwritten by RAM cache...');
+  await execCmd('pkill', ['-TERM', '-f', pattern]).catch(() => {});
+  let stopped = false;
+  for (let i = 0; i < 10; i++) {
+    await new Promise((r) => setTimeout(r, 200));
+    const still = await execCmd('pgrep', ['-f', pattern]).catch(() => ({ exitCode: 1, stdout: '' }));
+    if (still.exitCode !== 0 || !still.stdout.trim()) {
+      stopped = true;
+      break;
+    }
+  }
+  if (!stopped) {
+    onLine?.(
+      'stderr',
+      '[gemini] Warning: Antigravity language_server did not exit within 2s; reload IDE window after sync if chats do not appear immediately.'
+    );
+  } else {
+    onLine?.('system', '[gemini] Antigravity language_server stopped cleanly.');
+  }
+  return true;
 }
 
 async function checkpointGeminiSqliteDbs(geminiDir: string): Promise<void> {
@@ -120,7 +165,8 @@ async function getProtectedConversationIds(
   patterns: string[]
 ): Promise<Set<string>> {
   const result = new Set<string>();
-  if (patterns.length === 0) return result;
+  const cleanPats = patterns.filter(Boolean);
+  if (cleanPats.length === 0) return result;
   try {
     await fs.access(dbPath);
   } catch {
@@ -129,7 +175,9 @@ async function getProtectedConversationIds(
   const pyQuery = `
 import sqlite3, sys
 db_path = sys.argv[1]
-pats = sys.argv[2:]
+pats = [p for p in sys.argv[2:] if p]
+if not pats:
+    sys.exit(0)
 conn = sqlite3.connect(db_path, timeout=2.0)
 cur = conn.cursor()
 cond = " OR ".join(["workspace_uris LIKE ? OR project_id LIKE ?" for _ in pats])
@@ -141,7 +189,7 @@ for (cid,) in rows:
     print(cid)
 conn.close()
 `.trim();
-  const res = await execCmd('python3', ['-c', pyQuery, dbPath, ...patterns]).catch(() => ({ exitCode: 1, stdout: '' }));
+  const res = await execCmd('python3', ['-c', pyQuery, dbPath, ...cleanPats]).catch(() => ({ exitCode: 1, stdout: '' }));
   if (res.exitCode === 0) {
     for (const line of res.stdout.split('\n')) {
       const trimmed = line.trim();
@@ -151,10 +199,84 @@ conn.close()
   return result;
 }
 
+async function getNewerConversationIds(
+  srcDb: string,
+  destDb: string,
+  protectedIds: Set<string> = new Set()
+): Promise<Set<string>> {
+  const result = new Set<string>();
+  try {
+    await fs.access(srcDb);
+    await fs.access(destDb);
+  } catch {
+    return result;
+  }
+  const pyQuery = `
+from datetime import datetime, timezone
+import sqlite3, sys
+
+dest_db, src_db = sys.argv[1], sys.argv[2]
+
+def parse_lmt(val):
+    if not val:
+        return (0, 0.0, '')
+    s = str(val).strip()
+    try:
+        if s.endswith('Z'):
+            s = s[:-1] + '+00:00'
+        s = s.replace(' ', 'T', 1) if ' ' in s[:13] else s
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (1, dt.timestamp(), s)
+    except Exception:
+        return (0, 0.0, s)
+
+conn = sqlite3.connect(dest_db, timeout=2.0)
+conn.execute("ATTACH DATABASE ? AS src", (src_db,))
+m_cols = {r[1] for r in conn.execute("PRAGMA main.table_info(conversation_summaries)").fetchall()}
+s_cols = {r[1] for r in conn.execute("PRAGMA src.table_info(conversation_summaries)").fetchall()}
+if 'conversation_id' not in m_cols or 'conversation_id' not in s_cols:
+    conn.close()
+    sys.exit(0)
+
+lmt_expr_m = "last_modified_time" if 'last_modified_time' in m_cols else "''"
+lmt_expr_s = "last_modified_time" if 'last_modified_time' in s_cols else "''"
+step_expr_m = "step_count" if 'step_count' in m_cols else "0"
+step_expr_s = "step_count" if 'step_count' in s_cols else "0"
+
+m_map = {
+    r[0]: (parse_lmt(r[1]), int(r[2] or 0))
+    for r in conn.execute(f"SELECT conversation_id, {lmt_expr_m}, {step_expr_m} FROM main.conversation_summaries").fetchall()
+}
+for cid, s_lmt, s_steps in conn.execute(f"SELECT conversation_id, {lmt_expr_s}, {step_expr_s} FROM src.conversation_summaries").fetchall():
+    if cid not in m_map:
+        print(cid)
+        continue
+    m_parsed, m_st = m_map[cid]
+    s_parsed = parse_lmt(s_lmt)
+    s_st = int(s_steps or 0)
+    if s_parsed > m_parsed or (s_parsed == m_parsed and s_st > m_st):
+        print(cid)
+conn.close()
+`.trim();
+  const res = await execCmd('python3', ['-c', pyQuery, destDb, srcDb]).catch(() => ({ exitCode: 1, stdout: '' }));
+  if (res.exitCode === 0) {
+    for (const line of res.stdout.split('\n')) {
+      const trimmed = line.trim();
+      if (trimmed && !protectedIds.has(trimmed)) {
+        result.add(trimmed);
+      }
+    }
+  }
+  return result;
+}
+
 async function mergeConversationFiles(
   srcConvDir: string,
   destConvDir: string,
-  protectedIds: Set<string> = new Set()
+  protectedIds: Set<string> = new Set(),
+  newerIds: Set<string> = new Set()
 ): Promise<number> {
   let copiedOrUpdated = 0;
   try {
@@ -177,29 +299,86 @@ async function mergeConversationFiles(
         continue;
       }
       const srcStat = await fs.stat(srcFile);
-      // Keep whichever version is newer (or significantly larger if timestamps are close).
-      const srcIsNewer = srcStat.mtimeMs > destStat.mtimeMs + 2000;
-      const sameTimeBigger = Math.abs(srcStat.mtimeMs - destStat.mtimeMs) <= 2000 && srcStat.size > destStat.size;
-      if (srcIsNewer || sameTimeBigger) {
+      // Copy if summary DB says src is newer, or file mtime is newer (>50ms), or same mtime with larger size.
+      const dbSaysNewer = newerIds.has(cid);
+      const srcIsNewer = srcStat.mtimeMs > destStat.mtimeMs + 50;
+      const sameTimeBigger = Math.abs(srcStat.mtimeMs - destStat.mtimeMs) <= 50 && srcStat.size > destStat.size;
+      if (dbSaysNewer || srcIsNewer || sameTimeBigger) {
         await fs.copyFile(srcFile, destFile);
+        await fs.utimes(destFile, srcStat.atime, srcStat.mtime).catch(() => {});
         copiedOrUpdated++;
       }
     } catch {
+      const srcStat = await fs.stat(srcFile).catch(() => null);
       await fs.copyFile(srcFile, destFile);
+      if (srcStat) {
+        await fs.utimes(destFile, srcStat.atime, srcStat.mtime).catch(() => {});
+      }
       copiedOrUpdated++;
     }
   }
   return copiedOrUpdated;
 }
 
-async function mergeBrainDirs(srcBrainDir: string, destBrainDir: string): Promise<void> {
+async function copyBrainSubtree(
+  srcDir: string,
+  destDir: string,
+  isProtected: boolean,
+  forceNewer: boolean
+): Promise<void> {
+  await fs.mkdir(destDir, { recursive: true });
+  const entries = await fs.readdir(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      await copyBrainSubtree(srcPath, destPath, isProtected, forceNewer);
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    try {
+      const destStat = await fs.stat(destPath);
+      if (isProtected) continue;
+      const srcStat = await fs.stat(srcPath);
+      const srcIsNewer = srcStat.mtimeMs > destStat.mtimeMs + 50;
+      const sameTimeBigger = Math.abs(srcStat.mtimeMs - destStat.mtimeMs) <= 50 && srcStat.size > destStat.size;
+      if (forceNewer || srcIsNewer || sameTimeBigger) {
+        await fs.copyFile(srcPath, destPath);
+        await fs.utimes(destPath, srcStat.atime, srcStat.mtime).catch(() => {});
+      }
+    } catch {
+      const srcStat = await fs.stat(srcPath).catch(() => null);
+      await fs.copyFile(srcPath, destPath);
+      if (srcStat) {
+        await fs.utimes(destPath, srcStat.atime, srcStat.mtime).catch(() => {});
+      }
+    }
+  }
+}
+
+async function mergeBrainDirs(
+  srcBrainDir: string,
+  destBrainDir: string,
+  protectedIds: Set<string> = new Set(),
+  newerIds: Set<string> = new Set()
+): Promise<void> {
   try {
     await fs.access(srcBrainDir);
   } catch {
     return;
   }
   await fs.mkdir(destBrainDir, { recursive: true });
-  await fs.cp(srcBrainDir, destBrainDir, { recursive: true, force: false, errorOnExist: false }).catch(() => {});
+  const entries = await fs.readdir(srcBrainDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const srcPath = path.join(srcBrainDir, entry.name);
+    const destPath = path.join(destBrainDir, entry.name);
+    if (entry.isDirectory()) {
+      const cid = entry.name;
+      await copyBrainSubtree(srcPath, destPath, protectedIds.has(cid), newerIds.has(cid)).catch(() => {});
+    } else if (entry.isFile()) {
+      await fs.copyFile(srcPath, destPath).catch(() => {});
+    }
+  }
 }
 
 /**
@@ -212,134 +391,329 @@ async function mergeBrainDirs(srcBrainDir: string, destBrainDir: string): Promis
 async function mergeSummaryDbs(
   destDb: string,
   srcDb: string,
-  opts: { preservePatterns?: string[]; clearCliSourceWhenTitled?: boolean } = {}
+  opts: {
+    preservePatterns?: string[];
+    clearCliSourceWhenTitled?: boolean;
+    pathMappings?: WorkspacePathMapping[];
+  } = {}
 ): Promise<void> {
   try {
     await fs.access(srcDb);
   } catch {
     return;
   }
+  let effectiveSrcDb = srcDb;
   try {
     await fs.access(destDb);
   } catch {
     await fs.mkdir(path.dirname(destDb), { recursive: true });
     await fs.copyFile(srcDb, destDb);
-    return;
+    effectiveSrcDb = '';
   }
 
-  const patterns = opts.preservePatterns ?? [];
+  const patterns = (opts.preservePatterns ?? []).filter(Boolean);
   const clearCliSource = opts.clearCliSourceWhenTitled ? '1' : '0';
+  const localHome = os.homedir().replace(/\\/g, '/');
+  const mappingsJson = JSON.stringify(opts.pathMappings ?? []);
 
   const pyMerge = `
-import sqlite3, sys
+from datetime import datetime, timezone
+import json, os, re, sqlite3, sys
 
-dest_db, src_db, clear_cli = sys.argv[1], sys.argv[2], sys.argv[3] == '1'
-pats = sys.argv[4:]
+dest_db, src_db, clear_cli, local_home, mappings_json = sys.argv[1], sys.argv[2], sys.argv[3] == '1', sys.argv[4], sys.argv[5]
+pats = [p for p in sys.argv[6:] if p]
+path_mappings = []
+try:
+    for item in json.loads(mappings_json):
+        f_p = (item.get('from') or '').replace('\\\\', '/').rstrip('/')
+        t_p = (item.get('to') or '').replace('\\\\', '/').rstrip('/')
+        if f_p and t_p and f_p != t_p:
+            path_mappings.append((f_p, t_p))
+except Exception:
+    pass
+
+_HOME_URI_RE = re.compile(r'file:///(?:home/[^/"\\x27\\x5d]+|Users/[^/"\\x27\\x5d]+|root)(?=[/"\\x27\\x5d]|$)')
+
+def _remap_ws(ws):
+    if not ws:
+        return ws
+    out = ws
+    for src_p, dst_p in path_mappings:
+        src_uri = 'file://' + (src_p if src_p.startswith('/') else '/' + src_p)
+        dst_uri = 'file://' + (dst_p if dst_p.startswith('/') else '/' + dst_p)
+        out = re.sub(re.escape(src_uri) + r'(?=[/"\\x27\\x5d]|$)', lambda _m: dst_uri, out)
+    if local_home:
+        out = _HOME_URI_RE.sub(f'file://{local_home}', out)
+    return out
+
+def _parse_lmt(val):
+    if not val:
+        return (0, 0.0, '')
+    s = str(val).strip()
+    try:
+        if s.endswith('Z'):
+            s = s[:-1] + '+00:00'
+        s = s.replace(' ', 'T', 1) if ' ' in s[:13] else s
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (1, dt.timestamp(), s)
+    except Exception:
+        return (0, 0.0, s)
+
+def _read_varint(b, i):
+    res = 0
+    shift = 0
+    while True:
+        byte = b[i]
+        i += 1
+        res |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return res, i
+        shift += 7
+
+def _varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+def _patch_embedded_ws(b, depth=0):
+    out = bytearray()
+    i = 0
+    changed = False
+    n = len(b)
+    while i < n:
+        tag_start = i
+        tag, i = _read_varint(b, i)
+        fn, wt = tag >> 3, tag & 7
+        if wt == 0:
+            _, i = _read_varint(b, i)
+            out.extend(b[tag_start:i])
+        elif wt == 1:
+            i += 8
+            out.extend(b[tag_start:i])
+        elif wt == 5:
+            i += 4
+            out.extend(b[tag_start:i])
+        elif wt == 2:
+            ln, i = _read_varint(b, i)
+            payload = b[i:i+ln]
+            i += ln
+            patched_payload = payload
+            if fn in (1, 2, 7):
+                try:
+                    s = payload.decode('utf-8')
+                    if 'file:///' in s:
+                        remapped = _remap_ws(s)
+                        if remapped != s:
+                            patched_payload = remapped.encode('utf-8')
+                            changed = True
+                except Exception:
+                    if depth < 2 and fn == 1:
+                        try:
+                            sub_p, sub_c = _patch_embedded_ws(payload, depth + 1)
+                            if sub_c:
+                                patched_payload = sub_p
+                                changed = True
+                        except Exception:
+                            pass
+            elif depth < 2 and fn in (9, 17):
+                try:
+                    sub_p, sub_c = _patch_embedded_ws(payload, depth + 1)
+                    if sub_c:
+                        patched_payload = sub_p
+                        changed = True
+                except Exception:
+                    pass
+            if patched_payload is not payload:
+                out.extend(_varint(tag) + _varint(len(patched_payload)) + patched_payload)
+            else:
+                out.extend(b[tag_start:i])
+        else:
+            return b, False
+    return (bytes(out), True) if changed else (b, False)
+
+def _patch_raw_summary(raw_val, strip_cli):
+    if not raw_val:
+        return raw_val
+    b = bytes(raw_val)
+    try:
+        out = bytearray()
+        i = 0
+        n = len(b)
+        changed = False
+        while i < n:
+            tag_start = i
+            tag, i = _read_varint(b, i)
+            fn, wt = tag >> 3, tag & 7
+            if wt == 0:
+                val, i = _read_varint(b, i)
+                # Field 20 is TrajectorySummary.source (17 = CORTEX_TRAJECTORY_SOURCE_CLI).
+                if strip_cli and fn == 20 and val == 17:
+                    changed = True
+                    continue
+                out.extend(b[tag_start:i])
+            elif wt == 1:
+                i += 8
+                out.extend(b[tag_start:i])
+            elif wt == 5:
+                i += 4
+                out.extend(b[tag_start:i])
+            elif wt == 2:
+                ln, i = _read_varint(b, i)
+                payload = b[i:i+ln]
+                i += ln
+                if fn in (9, 17):
+                    sub_p, sub_c = _patch_embedded_ws(payload, 0)
+                    if sub_c:
+                        out.extend(_varint(tag) + _varint(len(sub_p)) + sub_p)
+                        changed = True
+                        continue
+                out.extend(b[tag_start:i])
+            else:
+                return raw_val
+        return bytes(out) if changed else raw_val
+    except Exception:
+        return raw_val
 
 conn = sqlite3.connect(dest_db, timeout=5.0)
-conn.execute("ATTACH DATABASE ? AS src", (src_db,))
-
 main_cols = [r[1] for r in conn.execute("PRAGMA main.table_info(conversation_summaries)").fetchall()]
-src_cols = [r[1] for r in conn.execute("PRAGMA src.table_info(conversation_summaries)").fetchall()]
-common_cols = [c for c in main_cols if c in src_cols]
-if not common_cols or 'conversation_id' not in common_cols:
-    conn.close()
-    sys.exit(0)
+has_title = 'title' in main_cols
+has_source = 'source' in main_cols
+has_lmt = 'last_modified_time' in main_cols
+has_steps = 'step_count' in main_cols
+has_raw = 'raw_summary' in main_cols
+has_ws = 'workspace_uris' in main_cols
+has_pid = 'project_id' in main_cols
 
-col_list = ", ".join(common_cols)
+if src_db:
+    conn.execute("ATTACH DATABASE ? AS src", (src_db,))
+    src_cols = [r[1] for r in conn.execute("PRAGMA src.table_info(conversation_summaries)").fetchall()]
+    common_cols = [c for c in main_cols if c in src_cols]
+    if not common_cols or 'conversation_id' not in common_cols:
+        conn.close()
+        sys.exit(0)
 
-# 1. Insert any conversations present in src that do not exist in main
-conn.execute(f"INSERT OR IGNORE INTO main.conversation_summaries ({col_list}) SELECT {col_list} FROM src.conversation_summaries")
+    col_list = ", ".join(common_cols)
 
-# 2. Build protected set from main so local protected workspaces are not overwritten by older src rows
-protected_ids = set()
-if pats:
-    cond = " OR ".join(["workspace_uris LIKE ? OR project_id LIKE ?" for _ in pats])
-    args = []
-    for p in pats:
-        args.extend([f"%{p}%", f"%{p}%"])
-    for (cid,) in conn.execute(f"SELECT conversation_id FROM main.conversation_summaries WHERE {cond}", args).fetchall():
-        protected_ids.add(cid)
+    # 1. Insert any conversations present in src that do not exist in main
+    conn.execute(f"INSERT OR IGNORE INTO main.conversation_summaries ({col_list}) SELECT {col_list} FROM src.conversation_summaries")
 
-has_title = 'title' in common_cols
-has_source = 'source' in common_cols
-has_lmt = 'last_modified_time' in common_cols
-has_steps = 'step_count' in common_cols
-has_raw = 'raw_summary' in common_cols
-has_ws = 'workspace_uris' in common_cols
+    # 2. Build protected set from main so local protected workspaces are not overwritten by older src rows
+    protected_ids = set()
+    if pats:
+        cond = " OR ".join(["workspace_uris LIKE ? OR project_id LIKE ?" for _ in pats])
+        args = []
+        for p in pats:
+            args.extend([f"%{p}%", f"%{p}%"])
+        for (cid,) in conn.execute(f"SELECT conversation_id FROM main.conversation_summaries WHERE {cond}", args).fetchall():
+            protected_ids.add(cid)
 
-main_rows = {
-    r[0]: dict(zip(common_cols, r))
-    for r in conn.execute(f"SELECT {col_list} FROM main.conversation_summaries").fetchall()
-}
-src_rows = {
-    r[0]: dict(zip(common_cols, r))
-    for r in conn.execute(f"SELECT {col_list} FROM src.conversation_summaries").fetchall()
-}
+    main_rows = {
+        r[0]: dict(zip(common_cols, r))
+        for r in conn.execute(f"SELECT {col_list} FROM main.conversation_summaries").fetchall()
+    }
+    src_rows = {
+        r[0]: dict(zip(common_cols, r))
+        for r in conn.execute(f"SELECT {col_list} FROM src.conversation_summaries").fetchall()
+    }
 
-for cid, s in src_rows.items():
-    m = main_rows.get(cid)
-    if not m:
-        continue
+    for cid, s in src_rows.items():
+        m = main_rows.get(cid)
+        if not m:
+            continue
 
-    m_title = (m.get('title') or '').strip() if has_title else ''
-    s_title = (s.get('title') or '').strip() if has_title else ''
-    m_lmt = str(m.get('last_modified_time') or '') if has_lmt else ''
-    s_lmt = str(s.get('last_modified_time') or '') if has_lmt else ''
-    m_steps = int(m.get('step_count') or 0) if has_steps else 0
-    s_steps = int(s.get('step_count') or 0) if has_steps else 0
+        m_title = (m.get('title') or '').strip() if has_title else ''
+        s_title = (s.get('title') or '').strip() if has_title else ''
+        m_lmt = _parse_lmt(m.get('last_modified_time')) if has_lmt else (0, 0.0, '')
+        s_lmt = _parse_lmt(s.get('last_modified_time')) if has_lmt else (0, 0.0, '')
+        m_steps = int(m.get('step_count') or 0) if has_steps else 0
+        s_steps = int(s.get('step_count') or 0) if has_steps else 0
 
-    if cid in protected_ids:
-        # Still backfill missing title/raw_summary if local protected row lost its title
-        if has_title and not m_title and s_title:
-            updates = ["title = ?"]
-            params = [s['title']]
-            if has_raw and s.get('raw_summary'):
-                updates.append("raw_summary = ?")
-                params.append(s['raw_summary'])
-            if has_source and (m.get('source') or '') == 'CORTEX_TRAJECTORY_SOURCE_CLI' and (s.get('source') or '') == '':
-                updates.append("source = ''")
-            params.append(cid)
-            conn.execute(f"UPDATE main.conversation_summaries SET {', '.join(updates)} WHERE conversation_id = ?", params)
-        continue
+        if has_ws:
+            s['workspace_uris'] = _remap_ws(s.get('workspace_uris'))
 
-    src_newer = s_lmt > m_lmt or (s_lmt == m_lmt and s_steps > m_steps)
-    if src_newer:
-        merged = dict(s)
-        # Never clobber a non-empty title with an empty one
-        if has_title and not s_title and m_title:
-            merged['title'] = m['title']
-            if has_raw and m.get('raw_summary'):
+        if cid in protected_ids:
+            if has_title and not m_title and s_title:
+                updates = ["title = ?"]
+                params = [s['title']]
+                if has_raw and s.get('raw_summary'):
+                    updates.append("raw_summary = ?")
+                    params.append(s['raw_summary'])
+                if has_source and (m.get('source') or '') == 'CORTEX_TRAJECTORY_SOURCE_CLI' and (s.get('source') or '') == '':
+                    updates.append("source = ''")
+                params.append(cid)
+                conn.execute(f"UPDATE main.conversation_summaries SET {', '.join(updates)} WHERE conversation_id = ?", params)
+            continue
+
+        src_newer = s_lmt > m_lmt or (s_lmt == m_lmt and s_steps > m_steps)
+        if src_newer:
+            merged = dict(s)
+            if has_title and not s_title and m_title:
+                merged['title'] = m['title']
+                if has_raw and m.get('raw_summary'):
+                    merged['raw_summary'] = m['raw_summary']
+            if has_source and (m.get('source') or '') == '' and (s.get('source') or '') == 'CORTEX_TRAJECTORY_SOURCE_CLI':
+                merged['source'] = ''
+            if has_ws and not (s.get('workspace_uris') or '').strip() and (m.get('workspace_uris') or '').strip():
+                merged['workspace_uris'] = m['workspace_uris']
+            if has_pid and not (s.get('project_id') or '').strip() and (m.get('project_id') or '').strip():
+                merged['project_id'] = m['project_id']
+            if has_raw and not s.get('raw_summary') and m.get('raw_summary'):
                 merged['raw_summary'] = m['raw_summary']
-        # Never clobber source='' with CORTEX_TRAJECTORY_SOURCE_CLI
-        if has_source and (m.get('source') or '') == '' and (s.get('source') or '') == 'CORTEX_TRAJECTORY_SOURCE_CLI':
-            merged['source'] = ''
-        if has_ws and not (s.get('workspace_uris') or '').strip() and (m.get('workspace_uris') or '').strip():
-            merged['workspace_uris'] = m['workspace_uris']
-        set_clause = ", ".join([f"{c} = ?" for c in common_cols if c != 'conversation_id'])
-        vals = [merged[c] for c in common_cols if c != 'conversation_id'] + [cid]
-        conn.execute(f"UPDATE main.conversation_summaries SET {set_clause} WHERE conversation_id = ?", vals)
-    else:
-        # Even if main is newer, backfill title/source/workspace_uris if main is missing them
-        updates = []
-        params = []
-        if has_title and not m_title and s_title:
-            updates.append("title = ?")
-            params.append(s['title'])
-            if has_raw and s.get('raw_summary'):
+            set_clause = ", ".join([f"{c} = ?" for c in common_cols if c != 'conversation_id'])
+            vals = [merged[c] for c in common_cols if c != 'conversation_id'] + [cid]
+            conn.execute(f"UPDATE main.conversation_summaries SET {set_clause} WHERE conversation_id = ?", vals)
+        else:
+            updates = []
+            params = []
+            m_is_cli = has_source and (m.get('source') or '') == 'CORTEX_TRAJECTORY_SOURCE_CLI'
+            s_is_ide = has_source and (s.get('source') or '') == ''
+            if has_title and not m_title and s_title:
+                updates.append("title = ?")
+                params.append(s['title'])
+                if has_raw and s.get('raw_summary'):
+                    updates.append("raw_summary = ?")
+                    params.append(s['raw_summary'])
+            elif m_is_cli and s_is_ide and has_raw and s.get('raw_summary'):
                 updates.append("raw_summary = ?")
                 params.append(s['raw_summary'])
-        if has_source and (m.get('source') or '') == 'CORTEX_TRAJECTORY_SOURCE_CLI' and (s.get('source') or '') == '':
-            updates.append("source = ''")
-        if has_ws and not (m.get('workspace_uris') or '').strip() and (s.get('workspace_uris') or '').strip():
-            updates.append("workspace_uris = ?")
-            params.append(s['workspace_uris'])
-        if updates:
-            params.append(cid)
-            conn.execute(f"UPDATE main.conversation_summaries SET {', '.join(updates)} WHERE conversation_id = ?", params)
+            elif has_raw and not m.get('raw_summary') and s.get('raw_summary'):
+                updates.append("raw_summary = ?")
+                params.append(s['raw_summary'])
+            if m_is_cli and s_is_ide:
+                updates.append("source = ''")
+            if has_ws and not (m.get('workspace_uris') or '').strip() and (s.get('workspace_uris') or '').strip():
+                updates.append("workspace_uris = ?")
+                params.append(s['workspace_uris'])
+            if has_pid and not (m.get('project_id') or '').strip() and (s.get('project_id') or '').strip():
+                updates.append("project_id = ?")
+                params.append(s['project_id'])
+            if updates:
+                params.append(cid)
+                conn.execute(f"UPDATE main.conversation_summaries SET {', '.join(updates)} WHERE conversation_id = ?", params)
 
-if clear_cli and has_title and has_source:
-    conn.execute("UPDATE main.conversation_summaries SET source = '' WHERE title != '' AND source = 'CORTEX_TRAJECTORY_SOURCE_CLI'")
+if clear_cli and has_source:
+    conn.execute("UPDATE main.conversation_summaries SET source = '' WHERE source = 'CORTEX_TRAJECTORY_SOURCE_CLI'")
+
+if has_ws:
+    for cid, ws in conn.execute("SELECT conversation_id, workspace_uris FROM main.conversation_summaries WHERE workspace_uris IS NOT NULL AND workspace_uris != ''").fetchall():
+        remapped = _remap_ws(ws)
+        if remapped != ws:
+            conn.execute("UPDATE main.conversation_summaries SET workspace_uris = ? WHERE conversation_id = ?", (remapped, cid))
+
+if has_raw:
+    for cid, raw in conn.execute("SELECT conversation_id, raw_summary FROM main.conversation_summaries WHERE raw_summary IS NOT NULL AND length(raw_summary) > 0").fetchall():
+        patched = _patch_raw_summary(raw, clear_cli)
+        if patched != bytes(raw):
+            conn.execute("UPDATE main.conversation_summaries SET raw_summary = ? WHERE conversation_id = ?", (patched, cid))
 
 # Keep FTS index in sync if present
 has_fts = conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='conversations_fts'").fetchone()
@@ -357,27 +731,27 @@ except Exception:
 
 # Rebuild agyhub_summaries_proto.pb / jetbox_summaries_proto.pb so language_server does not overwrite DB on restart
 if has_raw:
-    import os
     sub_name = os.path.basename(os.path.dirname(dest_db))
     proto_name = 'agyhub_summaries_proto.pb' if sub_name == 'antigravity' else ('jetbox_summaries_proto.pb' if sub_name == 'antigravity-cli' else '')
     if proto_name:
-        def _varint(n):
-            out = bytearray()
-            while True:
-                b = n & 0x7F
-                n >>= 7
-                if n:
-                    out.append(b | 0x80)
-                else:
-                    out.append(b)
-                    break
-            return bytes(out)
         buf = bytearray()
         for cid, raw in conn.execute("SELECT conversation_id, raw_summary FROM main.conversation_summaries WHERE raw_summary IS NOT NULL AND length(raw_summary) > 0").fetchall():
             cid_b = cid.encode('utf-8')
             raw_b = bytes(raw)
             entry = b'\\x0a' + _varint(len(cid_b)) + cid_b + b'\\x12' + _varint(len(raw_b)) + raw_b
             buf.extend(b'\\x0a' + _varint(len(entry)) + entry)
+        conv_dir = os.path.join(os.path.dirname(dest_db), 'conversations')
+        if os.path.isdir(conv_dir):
+            for fname in os.listdir(conv_dir):
+                if fname.endswith('.db'):
+                    cid = fname[:-3]
+                    try:
+                        mtime_sec = int(os.stat(os.path.join(conv_dir, fname)).st_mtime)
+                    except OSError:
+                        continue
+                    cid_b = cid.encode('utf-8')
+                    f2_entry = b'\\x0a' + _varint(len(cid_b)) + cid_b + b'\\x10' + _varint(mtime_sec)
+                    buf.extend(b'\\x12' + _varint(len(f2_entry)) + f2_entry)
         if buf:
             proto_path = os.path.join(os.path.dirname(dest_db), proto_name)
             tmp_proto = proto_path + '.tmp'
@@ -388,16 +762,17 @@ if has_raw:
 conn.close()
 `.trim();
 
-  await execCmd('python3', ['-c', pyMerge, destDb, srcDb, clearCliSource, ...patterns]);
+  await execCmd('python3', ['-c', pyMerge, destDb, effectiveSrcDb, clearCliSource, localHome, mappingsJson, ...patterns]);
 }
 
 async function mergeStagedGeminiIntoLocal(
   geminiDir: string,
   stageDir: string,
   workspaces: string[],
+  pathMappings: WorkspacePathMapping[],
   onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void
 ): Promise<void> {
-  const patterns = workspaces.map((w) => w.replace(/[^a-zA-Z0-9._-]/g, ''));
+  const patterns = workspaces.map((w) => w.replace(/[^a-zA-Z0-9._-]/g, '')).filter(Boolean);
 
   // Copy non-chat top-level files/dirs from stageDir (skills, mcp, settings, etc.) without clobbering
   // live conversation stores or lessons-learned.md.
@@ -468,17 +843,27 @@ async function mergeStagedGeminiIntoLocal(
 
     const localDb = path.join(localSub, 'conversation_summaries.db');
     const stageDb = path.join(stageSub, 'conversation_summaries.db');
-    const protectedIds = await getProtectedConversationIds(localDb, patterns);
+    const ideProtected = await getProtectedConversationIds(path.join(geminiDir, 'antigravity', 'conversation_summaries.db'), patterns);
+    const cliProtected = await getProtectedConversationIds(path.join(geminiDir, 'antigravity-cli', 'conversation_summaries.db'), patterns);
+    const protectedIds = new Set([...ideProtected, ...cliProtected]);
+    const newerIds = await getNewerConversationIds(stageDb, localDb, protectedIds);
 
     await mergeConversationFiles(
       path.join(stageSub, 'conversations'),
       path.join(localSub, 'conversations'),
-      protectedIds
+      protectedIds,
+      newerIds
     );
-    await mergeBrainDirs(path.join(stageSub, 'brain'), path.join(localSub, 'brain'));
+    await mergeBrainDirs(
+      path.join(stageSub, 'brain'),
+      path.join(localSub, 'brain'),
+      protectedIds,
+      newerIds
+    );
     await mergeSummaryDbs(localDb, stageDb, {
       preservePatterns: patterns,
       clearCliSourceWhenTitled: sub === 'antigravity',
+      pathMappings,
     });
   }
 
@@ -497,7 +882,9 @@ async function mergeStagedGeminiIntoLocal(
  * without overwriting either side's summaries.
  */
 export async function bridgeIdeAndCli(
-  onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void
+  onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void,
+  pathMappings: WorkspacePathMapping[] = [],
+  preserveWorkspaces: string[] = []
 ): Promise<void> {
   const geminiDir = getGeminiDir();
   const ideDir = path.join(geminiDir, 'antigravity');
@@ -510,17 +897,41 @@ export async function bridgeIdeAndCli(
   await fs.mkdir(ideDir, { recursive: true });
   await fs.mkdir(cliDir, { recursive: true });
 
-  const ideCopied = await mergeConversationFiles(path.join(cliDir, 'conversations'), path.join(ideDir, 'conversations'));
-  const cliCopied = await mergeConversationFiles(path.join(ideDir, 'conversations'), path.join(cliDir, 'conversations'));
-
-  await mergeBrainDirs(path.join(cliDir, 'brain'), path.join(ideDir, 'brain'));
-  await mergeBrainDirs(path.join(ideDir, 'brain'), path.join(cliDir, 'brain'));
-
   const ideDb = path.join(ideDir, 'conversation_summaries.db');
   const cliDb = path.join(cliDir, 'conversation_summaries.db');
 
-  await mergeSummaryDbs(ideDb, cliDb, { clearCliSourceWhenTitled: true });
-  await mergeSummaryDbs(cliDb, ideDb);
+  const patterns = preserveWorkspaces.map((w) => w.replace(/[^a-zA-Z0-9._-]/g, '')).filter(Boolean);
+  const ideProtected = await getProtectedConversationIds(ideDb, patterns);
+  const cliProtected = await getProtectedConversationIds(cliDb, patterns);
+
+  const cliNewerForIde = await getNewerConversationIds(cliDb, ideDb, ideProtected);
+  const ideNewerForCli = await getNewerConversationIds(ideDb, cliDb, cliProtected);
+
+  const ideCopied = await mergeConversationFiles(
+    path.join(cliDir, 'conversations'),
+    path.join(ideDir, 'conversations'),
+    ideProtected,
+    cliNewerForIde
+  );
+  const cliCopied = await mergeConversationFiles(
+    path.join(ideDir, 'conversations'),
+    path.join(cliDir, 'conversations'),
+    cliProtected,
+    ideNewerForCli
+  );
+
+  await mergeBrainDirs(path.join(cliDir, 'brain'), path.join(ideDir, 'brain'), ideProtected, cliNewerForIde);
+  await mergeBrainDirs(path.join(ideDir, 'brain'), path.join(cliDir, 'brain'), cliProtected, ideNewerForCli);
+
+  await mergeSummaryDbs(ideDb, cliDb, {
+    preservePatterns: patterns,
+    clearCliSourceWhenTitled: true,
+    pathMappings,
+  });
+  await mergeSummaryDbs(cliDb, ideDb, {
+    preservePatterns: patterns,
+    pathMappings,
+  });
 
   if (ideCopied > 0 || cliCopied > 0) {
     onLine?.('system', `[bridge] Synced conversations bidirectionally (CLI->IDE: ${ideCopied}, IDE->CLI: ${cliCopied}).`);

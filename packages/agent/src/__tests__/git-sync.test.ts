@@ -82,4 +82,125 @@ describe('syncGitProject auto-clone', () => {
       await fs.rm(tmpBase, { recursive: true, force: true });
     }
   });
+
+  it('auto-fetches, stashes, rebases, and retries push when remote is ahead (fetch first)', async () => {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'ragy-git-ff-'));
+    const bareDir = path.join(tmpBase, 'origin.git');
+    const vmDir = path.join(tmpBase, 'vm');
+    const clientDir = path.join(tmpBase, 'client');
+
+    try {
+      await execCmd('git', ['init', '--bare', bareDir]);
+      await execCmd('git', ['clone', bareDir, vmDir]);
+      await execCmd('git', ['-C', vmDir, 'config', 'user.email', 'test@example.com']);
+      await execCmd('git', ['-C', vmDir, 'config', 'user.name', 'Test']);
+      await fs.writeFile(path.join(vmDir, 'README.md'), '# init\n');
+      await execCmd('git', ['-C', vmDir, 'add', '.']);
+      await execCmd('git', ['-C', vmDir, 'commit', '-m', 'init']);
+      await execCmd('git', ['-C', vmDir, 'branch', '-M', 'main']);
+      await execCmd('git', ['-C', vmDir, 'push', '-u', 'origin', 'main']);
+
+      await execCmd('git', ['clone', bareDir, clientDir]);
+      await execCmd('git', ['-C', clientDir, 'config', 'user.email', 'test@example.com']);
+      await execCmd('git', ['-C', clientDir, 'config', 'user.name', 'Test']);
+
+      // Client pushes a new commit so origin/main moves ahead of vmDir
+      await fs.writeFile(path.join(clientDir, 'client.txt'), 'from client\n');
+      await execCmd('git', ['-C', clientDir, 'add', '.']);
+      await execCmd('git', ['-C', clientDir, 'commit', '-m', 'client commit']);
+      await execCmd('git', ['-C', clientDir, 'push', 'origin', 'main']);
+
+      // VM makes a separate commit AND leaves an uncommitted file
+      await fs.writeFile(path.join(vmDir, 'vm.txt'), 'from vm\n');
+      await execCmd('git', ['-C', vmDir, 'add', 'vm.txt']);
+      await execCmd('git', ['-C', vmDir, 'commit', '-m', 'vm commit']);
+      await fs.writeFile(path.join(vmDir, 'dirty.txt'), 'uncommitted\n');
+
+      const logs: string[] = [];
+      await syncGitProject({
+        project: {
+          id: 'prj_ff',
+          name: 'remote-agy',
+          type: 'git',
+          localPath: vmDir,
+          vmPath: vmDir,
+          originUrl: bareDir,
+          bucketId: 'r2_1',
+          syncStatus: 'synced',
+          envFiles: ['.env'],
+        },
+        direction: 'push',
+        onLine: (_s, l) => logs.push(l),
+      });
+
+      expect(logs.some((l) => l.includes('rejected (fetch first / non-fast-forward)'))).toBe(true);
+      expect(await fs.readFile(path.join(vmDir, 'client.txt'), 'utf8')).toBe('from client\n');
+      expect(await fs.readFile(path.join(vmDir, 'dirty.txt'), 'utf8')).toBe('uncommitted\n');
+
+      // Verify client can pull VM's commit cleanly
+      await execCmd('git', ['-C', clientDir, 'pull', '--ff-only', 'origin', 'main']);
+      expect(await fs.readFile(path.join(clientDir, 'vm.txt'), 'utf8')).toBe('from vm\n');
+    } finally {
+      await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it('aborts rebase cleanly and restores stash on real conflict', async () => {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'ragy-git-conflict-'));
+    const bareDir = path.join(tmpBase, 'origin.git');
+    const vmDir = path.join(tmpBase, 'vm');
+    const clientDir = path.join(tmpBase, 'client');
+
+    try {
+      await execCmd('git', ['init', '--bare', bareDir]);
+      await execCmd('git', ['clone', bareDir, vmDir]);
+      await execCmd('git', ['-C', vmDir, 'config', 'user.email', 'test@example.com']);
+      await execCmd('git', ['-C', vmDir, 'config', 'user.name', 'Test']);
+      await fs.writeFile(path.join(vmDir, 'shared.txt'), 'line 1\n');
+      await execCmd('git', ['-C', vmDir, 'add', '.']);
+      await execCmd('git', ['-C', vmDir, 'commit', '-m', 'init']);
+      await execCmd('git', ['-C', vmDir, 'branch', '-M', 'main']);
+      await execCmd('git', ['-C', vmDir, 'push', '-u', 'origin', 'main']);
+
+      await execCmd('git', ['clone', bareDir, clientDir]);
+      await execCmd('git', ['-C', clientDir, 'config', 'user.email', 'test@example.com']);
+      await execCmd('git', ['-C', clientDir, 'config', 'user.name', 'Test']);
+
+      await fs.writeFile(path.join(clientDir, 'shared.txt'), 'client edit\n');
+      await execCmd('git', ['-C', clientDir, 'add', '.']);
+      await execCmd('git', ['-C', clientDir, 'commit', '-m', 'client edit']);
+      await execCmd('git', ['-C', clientDir, 'push', 'origin', 'main']);
+
+      await fs.writeFile(path.join(vmDir, 'shared.txt'), 'vm edit\n');
+      await execCmd('git', ['-C', vmDir, 'add', '.']);
+      await execCmd('git', ['-C', vmDir, 'commit', '-m', 'vm edit']);
+      await fs.writeFile(path.join(vmDir, 'local-untracked.txt'), 'keep me\n');
+
+      await expect(
+        syncGitProject({
+          project: {
+            id: 'prj_conf',
+            name: 'conflict-proj',
+            type: 'git',
+            localPath: vmDir,
+            vmPath: vmDir,
+            originUrl: bareDir,
+            bucketId: 'r2_1',
+            syncStatus: 'synced',
+            envFiles: ['.env'],
+          },
+          direction: 'push',
+        })
+      ).rejects.toThrow(/Rebase conflict/);
+
+      // Ensure repo is NOT left in half-rebased state and untracked file was restored
+      const rebaseMergeExists = await fs
+        .access(path.join(vmDir, '.git', 'rebase-merge'))
+        .then(() => true, () => false);
+      expect(rebaseMergeExists).toBe(false);
+      expect(await fs.readFile(path.join(vmDir, 'local-untracked.txt'), 'utf8')).toBe('keep me\n');
+    } finally {
+      await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+  });
 });

@@ -6,6 +6,7 @@ import {
   encryptString,
   EnvEntry,
   EnvFileBlobMetadata,
+  Project,
   RagyError,
   sha256Hex,
 } from '@remote-agy/core';
@@ -123,4 +124,142 @@ export async function writeRestoredEnvFile(
   const safeName = path.basename(filename);
   const target = path.join(projectDir, safeName);
   await atomicWriteFile(target, plaintext, 0o600);
+}
+
+/**
+ * Merges two `.env` file contents: `primaryRaw` values win on conflicting keys,
+ * while keys present only in `secondaryRaw` are appended so neither side loses keys.
+ */
+export function mergeEnvContent(primaryRaw: string, secondaryRaw: string): { merged: string; addedFromSecondary: number } {
+  const primaryEntries = parseEnvContent(primaryRaw);
+  const secondaryEntries = parseEnvContent(secondaryRaw);
+  const primaryKeys = new Set(primaryEntries.map((e) => e.key));
+  const missingEntries = secondaryEntries.filter((e) => !primaryKeys.has(e.key));
+  if (missingEntries.length === 0) {
+    return { merged: primaryRaw, addedFromSecondary: 0 };
+  }
+  const base = primaryRaw.endsWith('\n') || primaryRaw.length === 0 ? primaryRaw : `${primaryRaw}\n`;
+  const extra = missingEntries
+    .map((e) => {
+      const needsQuotes = /[\s#'"]/.test(e.value);
+      const val = needsQuotes ? `"${e.value.replace(/"/g, '\\"')}"` : e.value;
+      return `${e.key}=${val}`;
+    })
+    .join('\n');
+  return { merged: `${base}${extra}\n`, addedFromSecondary: missingEntries.length };
+}
+
+export async function syncProjectEnvFiles(params: {
+  project: Project;
+  projectDir: string;
+  direction: 'push' | 'pull' | 'sync';
+  role?: 'client' | 'vm';
+  workerUrl: string;
+  deviceToken: string;
+  deviceId: string;
+  vaultMasterKey: string;
+  onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void;
+}): Promise<void> {
+  const { project, projectDir, direction, role, workerUrl, deviceToken, deviceId, vaultMasterKey, onLine } = params;
+  const baseUrl = workerUrl.replace(/\/$/, '');
+
+  const putBlob = async (filename: string, contentOverride?: string) => {
+    const content = contentOverride ?? (await fs.readFile(path.join(projectDir, filename), 'utf8'));
+    const sha256 = await sha256Hex(content);
+    const envelope = await encryptString(content, vaultMasterKey);
+    const blob: EnvFileBlobMetadata = {
+      projectId: project.id,
+      filename,
+      sha256,
+      updatedAt: new Date().toISOString(),
+      updatedByDeviceId: deviceId,
+      ciphertext: JSON.stringify(envelope),
+    };
+    const res = await fetch(`${baseUrl}/api/env/${project.id}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${deviceToken}`,
+      },
+      body: JSON.stringify(blob),
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} pushing ${filename}`);
+    }
+  };
+
+  if (direction === 'push') {
+    const files = await discoverEnvFiles(projectDir, project.envFiles);
+    for (const fn of files) {
+      await putBlob(fn);
+    }
+    return;
+  }
+
+  const envRes = await fetch(`${baseUrl}/api/env/${project.id}`, {
+    headers: { Authorization: `Bearer ${deviceToken}` },
+  });
+  const vaultBlobs = envRes.ok
+    ? ((await envRes.json()) as { blobs: EnvFileBlobMetadata[] }).blobs ?? []
+    : [];
+  const vaultByName = new Map(vaultBlobs.map((b) => [path.basename(b.filename), b]));
+
+  if (direction === 'pull') {
+    for (const b of vaultBlobs) {
+      const plain = await unsealEnvBlob(b, vaultMasterKey);
+      await writeRestoredEnvFile(projectDir, b.filename, plain);
+    }
+    return;
+  }
+
+  // direction === 'sync': bidirectional timestamp + key-preserving merge
+  const localFiles = await discoverEnvFiles(projectDir, project.envFiles);
+  const localSet = new Set(localFiles.map((f) => path.basename(f)));
+  const allNames = new Set([...localSet, ...vaultByName.keys()]);
+
+  for (const name of allNames) {
+    const hasLocal = localSet.has(name);
+    const blob = vaultByName.get(name);
+
+    if (hasLocal && !blob) {
+      await putBlob(name);
+      onLine?.('system', `[env] Pushed local-only '${name}' for '${project.name}' to Vault.`);
+      continue;
+    }
+    if (!hasLocal && blob) {
+      const plain = await unsealEnvBlob(blob, vaultMasterKey);
+      await writeRestoredEnvFile(projectDir, name, plain);
+      onLine?.('system', `[env] Pulled '${name}' for '${project.name}' from Vault.`);
+      continue;
+    }
+    if (!hasLocal || !blob) continue;
+
+    const fullPath = path.join(projectDir, name);
+    const [localRaw, st, vaultPlain] = await Promise.all([
+      fs.readFile(fullPath, 'utf8'),
+      fs.stat(fullPath),
+      unsealEnvBlob(blob, vaultMasterKey),
+    ]);
+    const localSha = await sha256Hex(localRaw);
+    if (localSha === blob.sha256) continue;
+
+    const vaultTime = Date.parse(blob.updatedAt) || 0;
+    const localNewer = st.mtimeMs > vaultTime + 2000 || (Math.abs(st.mtimeMs - vaultTime) <= 2000 && role === 'vm');
+
+    if (localNewer) {
+      const { merged, addedFromSecondary } = mergeEnvContent(localRaw, vaultPlain);
+      if (addedFromSecondary > 0) {
+        await writeRestoredEnvFile(projectDir, name, merged);
+      }
+      await putBlob(name, merged);
+      onLine?.('system', `[env] Synced '${name}' for '${project.name}' (local -> Vault, merged ${addedFromSecondary} vault key(s)).`);
+    } else {
+      const { merged, addedFromSecondary } = mergeEnvContent(vaultPlain, localRaw);
+      await writeRestoredEnvFile(projectDir, name, merged);
+      if (addedFromSecondary > 0) {
+        await putBlob(name, merged);
+      }
+      onLine?.('system', `[env] Synced '${name}' for '${project.name}' (Vault -> local, preserved ${addedFromSecondary} local key(s)).`);
+    }
+  }
 }
