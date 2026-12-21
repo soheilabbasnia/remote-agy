@@ -90,7 +90,8 @@ program
   .version('0.12.0')
   .option('--json', 'Output structured JSON', false)
   .option('--dry-run', 'Preview actions without modifying state', false)
-  .option('-y, --yes, --non-interactive', 'Skip confirmation prompts', false)
+  .option('--non-interactive', 'Skip confirmation prompts', false)
+  .option('-y, --yes', 'Alias for --non-interactive', false)
   .option('--force', 'Force overwrite or bypass large-file guard', false);
 
 async function runPairFlow(cmdOpts: { worker?: string; role: string; name: string }, asJson: boolean): Promise<string> {
@@ -200,12 +201,12 @@ async function runInitFlow(options: {
   role?: string;
   name?: string;
 }): Promise<void> {
-  const opts = program.opts<{ json: boolean; dryRun: boolean; nonInteractive: boolean; force: boolean }>();
+  const opts = program.opts<{ json: boolean; dryRun: boolean; nonInteractive: boolean; yes: boolean; force: boolean }>();
   await ensureRagyDirs();
   const cfg = await readLocalConfig();
   if (options.worker) cfg.workerUrl = options.worker;
 
-  if (!opts.nonInteractive) {
+  if (!opts.nonInteractive && !opts.yes) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     try {
       const workerUrl = await rl.question(
@@ -588,9 +589,9 @@ async function runCliSync(direction: 'sync' | 'push' | 'pull') {
   out({ ok: true, direction, projectsSynced: projects.length }, gOpts.json, `[+] ${direction} completed.`);
 }
 
-program.command('sync').option('-y, --yes, --non-interactive', 'Skip confirmation prompts').description('Smart bidirectional sync').action(() => runCliSync('sync'));
-program.command('push').option('-y, --yes, --non-interactive', 'Skip confirmation prompts').description('Push local projects, .env & ~/.gemini to R2/Git').action(() => runCliSync('push'));
-program.command('pull').option('-y, --yes, --non-interactive', 'Skip confirmation prompts').description('Pull Git, .env & ~/.gemini from R2/Git').action(() => runCliSync('pull'));
+program.command('sync').option('--non-interactive', 'Skip confirmation prompts').option('-y, --yes', 'Alias for --non-interactive').description('Smart bidirectional sync').action(() => runCliSync('sync'));
+program.command('push').option('--non-interactive', 'Skip confirmation prompts').option('-y, --yes', 'Alias for --non-interactive').description('Push local projects, .env & ~/.gemini to R2/Git').action(() => runCliSync('push'));
+program.command('pull').option('--non-interactive', 'Skip confirmation prompts').option('-y, --yes', 'Alias for --non-interactive').description('Pull Git, .env & ~/.gemini from R2/Git').action(() => runCliSync('pull'));
 
 const envCmd = program.command('env').description('Manage encrypted .env files via Env Vault');
 
@@ -861,12 +862,12 @@ storageCmd
     quota: string;
     primary: boolean;
   }) => {
-    const gOpts = program.opts<{ json: boolean; nonInteractive: boolean }>();
+    const gOpts = program.opts<{ json: boolean; nonInteractive: boolean; yes: boolean }>();
     const identity = await readDeviceIdentity();
     if (!identity) throw new Error('Device must be paired first (`ragy pair`).');
 
     let { label, accountId, bucket, accessKey, secretKey } = cmdOpts;
-    if (!gOpts.nonInteractive && (!label || !accountId || !bucket || !accessKey || !secretKey)) {
+    if (!gOpts.nonInteractive && !gOpts.yes && (!label || !accountId || !bucket || !accessKey || !secretKey)) {
       const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
       try {
         label = label || (await rl.question('Bucket Label (e.g. Primary R2): '));

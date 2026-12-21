@@ -578,6 +578,7 @@ async function startVmServices(
   const cronExpr = intervalMin === 60 ? '0 * * * *' : '*/30 * * * *';
   const script = [
     'export PATH="$HOME/.local/bin:$PATH"',
+    'sudo loginctl enable-linger "$USER" >/dev/null 2>&1 || true',
     'sudo service cron start >/dev/null 2>&1 || true',
     'if [ -x "$HOME/.local/bin/ragy" ]; then',
     `  CRON_LINE="${cronExpr} flock -n /tmp/ragy-backup.lock $HOME/.local/bin/ragy sync --non-interactive >> $HOME/.ragy/backup.log 2>&1"`,
@@ -598,8 +599,8 @@ async function startVmServices(
     'if tmux has-session -t agy 2>/dev/null; then',
     '  echo "[tmux] session agy is already running."',
     'else',
-    '  tmux new-session -d -s agy "$HOME/.local/bin/agy --remote-control"',
-    '  echo "[tmux] Started session agy running: agy --remote-control"',
+    '  tmux new-session -d -s agy "while true; do \\"$HOME/.local/bin/agy\\" --remote-control; sleep 3; done"',
+    '  echo "[tmux] Started session agy running: agy --remote-control (auto-restart)"',
     'fi',
   ].join('\n');
   await vmExec(slug, script, opts);

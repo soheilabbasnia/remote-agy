@@ -208,7 +208,13 @@ export async function restartAgyTmux(
   await execCmd('tmux', ['kill-session', '-t', 'agy']).catch(() => {});
   await execCmd('pkill', ['-x', 'agy']).catch(() => {});
   await new Promise((r) => setTimeout(r, 500));
-  const res = await execCmd('tmux', ['new-session', '-d', '-s', 'agy', `${agyBin} --remote-control`]);
+  const res = await execCmd('tmux', [
+    'new-session',
+    '-d',
+    '-s',
+    'agy',
+    `while true; do "${agyBin}" --remote-control; sleep 3; done`,
+  ]);
   if (res.exitCode === 0) {
     await new Promise((r) => setTimeout(r, 1000));
     const check = await execCmd('tmux', ['has-session', '-t', 'agy']);
