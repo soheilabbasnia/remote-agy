@@ -74,7 +74,7 @@ export interface SetupSummary {
   workerUrl: string;
   adminPassword: string;
   deviceId: string;
-  daemon: 'systemd' | 'background' | 'already-running' | 'dry-run';
+  daemon: 'systemd' | 'launchd' | 'background' | 'already-running' | 'dry-run';
   r2Bucket: string;
   r2CredentialsConfigured: boolean;
   cloudflareAccountId?: string;
@@ -86,7 +86,7 @@ export interface SetupDeps {
   execCmd?: typeof execCmd;
   runInteractive?: (cmd: string, args: readonly string[], cwd?: string) => Promise<number>;
   fetchFn?: typeof fetch;
-  installDaemon?: () => Promise<'systemd' | 'background' | 'already-running'>;
+  installDaemon?: () => Promise<'systemd' | 'launchd' | 'background' | 'already-running'>;
   ensurePrereqs?: typeof ensureClientPrerequisites;
   sleep?: (ms: number) => Promise<void>;
   repoRoot?: string;
@@ -505,7 +505,7 @@ export async function runFullSetup(
   await ensureRagyDirs();
 
   // Step 1 — Client Prerequisites & Symlinks
-  log('[1/7] Checking client prerequisites (restic, freestyle) & CLI symlinks...');
+  log('[1/7] Checking client prerequisites (restic, rsync, unison, freestyle) & CLI symlinks...');
   const prerequisites = await ensurePrereqs(
     { dryRun: options.dryRun },
     { onLog: log }

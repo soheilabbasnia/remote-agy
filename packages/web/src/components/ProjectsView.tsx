@@ -13,6 +13,7 @@ interface ProjectsViewProps {
   onClearFsPick: () => void;
   onAddProject: (input: {
     localPath: string;
+    vmPath?: string;
     name?: string;
     bucketId?: string;
     type?: 'git' | 'folder';
@@ -42,18 +43,30 @@ export function ProjectsView({
   const [query, setQuery] = useState('');
   const [showAdd, setShowAdd] = useState(false);
   const [localPath, setLocalPath] = useState('');
+  const [vmPath, setVmPath] = useState('');
   const [projectName, setProjectName] = useState('');
   const [projectType, setProjectType] = useState<'git' | 'folder'>('git');
   const [selectedBucketId, setSelectedBucketId] = useState('');
   const [detectedEnvFiles, setDetectedEnvFiles] = useState<string[]>([]);
   const [selectedQueue, setSelectedQueue] = useState<FsEntry[]>([]);
+  const [browseDeviceId, setBrowseDeviceId] = useState('');
+  const [browsingLocalOnly, setBrowsingLocalOnly] = useState(false);
   const [pickingBusy, setPickingBusy] = useState(false);
   const [addingBulk, setAddingBulk] = useState(false);
   const [error, setError] = useState('');
 
-  const onlineAgent =
-    devices.find((d) => d.role === 'client' && d.status !== 'offline') ??
-    devices.find((d) => d.status !== 'offline');
+  const onlineDevices = useMemo(
+    () => devices.filter((d) => d.status !== 'offline'),
+    [devices]
+  );
+  const clientAgent =
+    onlineDevices.find((d) => d.role === 'client') ??
+    onlineDevices.find((d) => d.role !== 'vm');
+  const activeBrowseDevice =
+    onlineDevices.find((d) => d.id === browseDeviceId) ??
+    clientAgent ??
+    onlineDevices[0];
+  const isBrowsingVm = activeBrowseDevice?.role === 'vm';
 
   useEffect(() => {
     if (!fsPick) return;
@@ -64,17 +77,22 @@ export function ProjectsView({
       return;
     }
     if (fsPick.entries.length > 0) {
-      setSelectedQueue((prev) => {
-        const existing = new Set(prev.map((e) => e.path));
-        const merged = [...prev];
-        for (const ent of fsPick.entries) {
-          if (!existing.has(ent.path)) merged.push(ent);
-        }
-        return merged;
-      });
+      if (vmPath.trim() || browsingLocalOnly) {
+        const first = fsPick.entries[0];
+        if (first) setLocalPath(first.path);
+      } else {
+        setSelectedQueue((prev) => {
+          const existing = new Set(prev.map((e) => e.path));
+          const merged = [...prev];
+          for (const ent of fsPick.entries) {
+            if (!existing.has(ent.path)) merged.push(ent);
+          }
+          return merged;
+        });
+      }
     }
     onClearFsPick();
-  }, [fsPick, onClearFsPick]);
+  }, [fsPick, onClearFsPick, vmPath, browsingLocalOnly]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -90,6 +108,7 @@ export function ProjectsView({
     try {
       await onAddProject({
         localPath: localPath.trim(),
+        vmPath: vmPath.trim() || undefined,
         name: projectName.trim() || undefined,
         type: projectType,
         bucketId: selectedBucketId || undefined,
@@ -99,8 +118,10 @@ export function ProjectsView({
         onDispatchJob('env_push');
       }
       setLocalPath('');
+      setVmPath('');
       setProjectName('');
       setDetectedEnvFiles([]);
+      setBrowsingLocalOnly(false);
       setShowAdd(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -159,8 +180,12 @@ export function ProjectsView({
         <button
           type="button"
           onClick={() => {
-            setShowAdd((v) => !v);
-            if (onlineAgent) onBrowseFs(onlineAgent.id, '~');
+            const nextOpen = !showAdd;
+            setShowAdd(nextOpen);
+            if (nextOpen && activeBrowseDevice) {
+              setBrowseDeviceId(activeBrowseDevice.id);
+              onBrowseFs(activeBrowseDevice.id, '~');
+            }
           }}
           className="px-3.5 py-2 text-sm font-medium rounded shrink-0"
           style={{ backgroundColor: 'var(--cta-bg)', color: 'var(--cta-text)' }}
@@ -177,15 +202,39 @@ export function ProjectsView({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-mono font-semibold uppercase">Add Project / Folder</h3>
-            <div className="flex items-center gap-2">
-              {onlineAgent && (
+            <div className="flex flex-wrap items-center gap-2">
+              {onlineDevices.length > 0 && (
+                <select
+                  aria-label="Browse device"
+                  value={activeBrowseDevice?.id ?? ''}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setBrowseDeviceId(nextId);
+                    setBrowsingLocalOnly(false);
+                    onBrowseFs(nextId, '~');
+                  }}
+                  className="px-2.5 py-1.5 text-xs font-mono rounded border"
+                  style={{
+                    backgroundColor: 'var(--bg-canvas)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  {onlineDevices.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name} ({d.role === 'vm' ? 'VM' : 'Client'})
+                    </option>
+                  ))}
+                </select>
+              )}
+              {clientAgent && (
                 <button
                   type="button"
                   disabled={pickingBusy}
                   onClick={() => {
                     setError('');
                     setPickingBusy(true);
-                    onPickFs(onlineAgent.id);
+                    onPickFs(clientAgent.id);
                   }}
                   className="px-3 py-1.5 text-xs font-mono rounded border disabled:opacity-50"
                   style={{
@@ -216,14 +265,63 @@ export function ProjectsView({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-[11px] font-mono mb-1" style={{ color: 'var(--text-secondary)' }}>
-                Local Path *
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-[11px] font-mono" style={{ color: 'var(--text-secondary)' }}>
+                  Local Path (Client) *
+                </label>
+                {clientAgent && (isBrowsingVm || Boolean(vmPath.trim())) && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBrowseDeviceId(clientAgent.id);
+                        setBrowsingLocalOnly(true);
+                        onBrowseFs(clientAgent.id, '~');
+                      }}
+                      className="text-[11px] font-mono underline"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      Browse Client
+                    </button>
+                    <button
+                      type="button"
+                      disabled={pickingBusy}
+                      onClick={() => {
+                        setError('');
+                        setBrowsingLocalOnly(true);
+                        setPickingBusy(true);
+                        onPickFs(clientAgent.id);
+                      }}
+                      className="text-[11px] font-mono underline disabled:opacity-50"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      Pick Client Folder
+                    </button>
+                  </div>
+                )}
+              </div>
               <input
                 required
                 value={localPath}
                 onChange={(e) => setLocalPath(e.target.value)}
                 placeholder="/home/user/Projects/my-app"
+                className="w-full px-3.5 py-2 text-sm font-mono rounded border"
+                style={{
+                  backgroundColor: 'var(--bg-canvas)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-mono mb-1" style={{ color: 'var(--text-secondary)' }}>
+                VM Path (optional)
+              </label>
+              <input
+                value={vmPath}
+                onChange={(e) => setVmPath(e.target.value)}
+                placeholder="/home/ubuntu/projects/my-app (auto if empty)"
                 className="w-full px-3.5 py-2 text-sm font-mono rounded border"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
@@ -356,15 +454,22 @@ export function ProjectsView({
             </div>
           )}
 
-          {onlineAgent && fsList && (
+          {activeBrowseDevice && fsList && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
-                <span>Browse {onlineAgent.name}: {fsList.path} (check to multi-select, double-click to enter)</span>
+                <span>
+                  Browse {activeBrowseDevice.name} ({isBrowsingVm ? 'VM' : 'Client'}): {fsList.path}{' '}
+                  {isBrowsingVm
+                    ? '(click to set VM Path, double-click to enter)'
+                    : browsingLocalOnly
+                      ? '(click to set Local Path on Client, double-click to enter)'
+                      : '(check to multi-select, double-click to enter)'}
+                </span>
                 <button
                   type="button"
                   onClick={() => {
                     const parent = fsList.path.split('/').slice(0, -1).join('/') || '/';
-                    onBrowseFs(onlineAgent.id, parent);
+                    onBrowseFs(activeBrowseDevice.id, parent);
                   }}
                   className="underline"
                 >
@@ -382,23 +487,34 @@ export function ProjectsView({
                       key={ent.path}
                       className="px-3 py-1.5 flex items-center justify-between text-sm font-mono hover:opacity-80 cursor-pointer gap-2"
                       onClick={() => {
-                        setLocalPath(ent.path);
-                        setProjectName(ent.name);
-                        setProjectType(ent.isGit ? 'git' : 'folder');
-                        setDetectedEnvFiles(ent.envFiles ?? []);
+                        if (isBrowsingVm) {
+                          setVmPath(ent.path);
+                          setProjectName(ent.name);
+                          setProjectType(ent.isGit ? 'git' : 'folder');
+                          setDetectedEnvFiles(ent.envFiles ?? []);
+                        } else if (browsingLocalOnly) {
+                          setLocalPath(ent.path);
+                        } else {
+                          setLocalPath(ent.path);
+                          setProjectName(ent.name);
+                          setProjectType(ent.isGit ? 'git' : 'folder');
+                          setDetectedEnvFiles(ent.envFiles ?? []);
+                        }
                       }}
-                      onDoubleClick={() => onBrowseFs(onlineAgent.id, ent.path)}
+                      onDoubleClick={() => onBrowseFs(activeBrowseDevice.id, ent.path)}
                     >
                       <div className="flex items-center gap-2 min-w-0">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) => {
-                            e.stopPropagation();
-                            toggleQueueItem(ent);
-                          }}
-                          onClick={(e) => e.stopPropagation()}
-                        />
+                        {!isBrowsingVm && !browsingLocalOnly && (
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              e.stopPropagation();
+                              toggleQueueItem(ent);
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                          />
+                        )}
                         <span className="truncate">{ent.name}/</span>
                       </div>
                       <div className="flex items-center gap-2 shrink-0 text-xs">
@@ -494,7 +610,7 @@ export function ProjectsView({
                       type="button"
                       onClick={() => {
                         const client = devices.find((d) => d.role === 'client' && d.status !== 'offline');
-                        onDispatchJob('pull', p.id, undefined, client?.id);
+                        onDispatchJob('push', p.id, undefined, client?.id);
                       }}
                       className="px-3 py-1.5 text-sm font-mono rounded border"
                       style={{
@@ -502,9 +618,9 @@ export function ProjectsView({
                         borderColor: 'var(--btn-sec-border)',
                         color: 'var(--btn-sec-text)',
                       }}
-                      title="Pull latest changes onto Client"
+                      title="Push project from Client to Server"
                     >
-                      Pull
+                      Push
                     </button>
 
                     <button

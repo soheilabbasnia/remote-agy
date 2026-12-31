@@ -13,6 +13,8 @@ import type {
   R2BucketInput,
   R2BucketPublic,
   SnapshotRecord,
+  TelegramBotConfigPublic,
+  TelegramContentItem,
   UiToWorkerMessage,
   VmRecord,
   WorkerToUiMessage,
@@ -39,6 +41,8 @@ export interface ControlPlaneState {
   jobs: JobRecord[];
   alerts: AlertRecord[];
   logs: LogStreamLine[];
+  telegramConfig: TelegramBotConfigPublic | null;
+  telegramItems: TelegramContentItem[];
   oauthBanner: { jobId: string; profileName: string; url: string } | null;
   fsList: { path: string; entries: FsEntry[]; error?: string } | null;
   fsPick: { entries: FsEntry[]; error?: string } | null;
@@ -58,6 +62,8 @@ export function useControlPlane(enabled = true) {
     jobs: [],
     alerts: [],
     logs: [],
+    telegramConfig: null,
+    telegramItems: [],
     oauthBanner: null,
     fsList: null,
     fsPick: null,
@@ -106,6 +112,8 @@ export function useControlPlane(enabled = true) {
                 snapshots: msg.snapshots,
                 jobs: msg.jobs,
                 alerts: msg.alerts,
+                telegramConfig: msg.telegramConfig ?? s.telegramConfig,
+                telegramItems: msg.telegramItems ?? s.telegramItems,
               }));
               break;
             case 'event:job_log':
@@ -243,7 +251,7 @@ export function useControlPlane(enabled = true) {
     addBucket: (input: R2BucketInput) =>
       apiFetch<{ ok: boolean; id: string }>('/api/buckets', { method: 'POST', body: JSON.stringify(input) }),
     deleteBucket: (id: string) => apiFetch('/api/buckets/' + id, { method: 'DELETE' }),
-    addProject: (input: { localPath: string; name?: string; bucketId?: string; type?: 'git' | 'folder'; envFiles?: string[] }) =>
+    addProject: (input: { localPath: string; vmPath?: string; name?: string; bucketId?: string; type?: 'git' | 'folder'; envFiles?: string[] }) =>
       apiFetch('/api/projects', { method: 'POST', body: JSON.stringify(input) }),
     updateProjectBucket: (id: string, bucketId: string) =>
       apiFetch('/api/projects/' + id, { method: 'PATCH', body: JSON.stringify({ bucketId }) }),
@@ -307,5 +315,30 @@ export function useControlPlane(enabled = true) {
         method: 'POST',
         body: JSON.stringify(payload),
       }),
+    saveTelegramConfig: (payload: {
+      botToken?: string;
+      enabled?: boolean;
+      folderName?: string;
+      targetDeviceId?: string | null;
+    }) =>
+      apiFetch<{ ok: boolean; config: TelegramBotConfigPublic }>('/api/telegram/config', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }),
+    disconnectTelegramBot: () => apiFetch('/api/telegram/config', { method: 'DELETE' }),
+    addTelegramAllowedId: (id: string, label?: string) =>
+      apiFetch('/api/telegram/allowed-ids', {
+        method: 'POST',
+        body: JSON.stringify({ id, label }),
+      }),
+    removeTelegramAllowedId: (id: string) =>
+      apiFetch(`/api/telegram/allowed-ids/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    retryTelegramItem: (id: string) =>
+      apiFetch<{ ok: boolean; dispatched: boolean }>(`/api/telegram/items/${encodeURIComponent(id)}/retry`, {
+        method: 'POST',
+      }),
+    deleteTelegramItem: (id: string) =>
+      apiFetch(`/api/telegram/items/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    clearTelegramItems: () => apiFetch('/api/telegram/items', { method: 'DELETE' }),
   };
 }

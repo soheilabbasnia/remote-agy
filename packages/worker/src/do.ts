@@ -16,6 +16,11 @@ import {
   R2BucketInputSchema,
   R2BucketPublic,
   SnapshotRecord,
+  TelegramAllowedId,
+  TelegramBotConfigPublic,
+  TelegramContentItem,
+  TelegramIdSchema,
+  FolderNameSchema,
   UiToWorkerMessageSchema,
   VmRecord,
   VmRecordSchema,
@@ -28,6 +33,17 @@ import {
 import type { WorkerEnv } from './env.js';
 import { sendTelegramAlert } from './notify.js';
 import { bucketUsagePct, resolveR2Endpoint, selectBucketForNewProject } from './routing.js';
+import {
+  answerTelegramCallback,
+  buildFolderMenuPayload,
+  editTelegramMessage,
+  extractTelegramContent,
+  sanitizeTelegramSubpath,
+  sendTelegramReply,
+  TELEGRAM_PERSISTENT_KEYBOARD,
+  telegramApi,
+  type TelegramUpdate,
+} from './telegram.js';
 import { requireEncryptionKey, sealSecret, unsealSecret } from './vault.js';
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
@@ -38,6 +54,7 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
   private sql: SqlStorage;
   private pendingMigrations = new Map<string, { oldSlug: string; newSlug: string }>();
   private pendingSyncAll = new Set<string>();
+  private pendingTelegramRpc = new Map<string, (payload: unknown) => void>();
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
@@ -218,7 +235,81 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS telegram_config (
+        id TEXT PRIMARY KEY,
+        bot_token_enc TEXT,
+        webhook_secret TEXT NOT NULL,
+        bot_username TEXT,
+        bot_name TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        folder_name TEXT NOT NULL DEFAULT 'TelContent',
+        target_device_id TEXT,
+        webhook_url TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS telegram_allowed_ids (
+        id TEXT PRIMARY KEY,
+        label TEXT,
+        added_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS telegram_items (
+        id TEXT PRIMARY KEY,
+        telegram_message_id INTEGER NOT NULL,
+        sender_id TEXT NOT NULL,
+        sender_username TEXT,
+        sender_name TEXT,
+        chat_id TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        text TEXT,
+        caption TEXT,
+        file_id TEXT,
+        file_name TEXT,
+        mime_type TEXT,
+        file_size INTEGER,
+        folder_name TEXT NOT NULL,
+        subpath TEXT NOT NULL DEFAULT '',
+        target_device_id TEXT,
+        saved_path TEXT,
+        status TEXT NOT NULL,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        delivered_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS telegram_user_state (
+        chat_id TEXT PRIMARY KEY,
+        current_subpath TEXT NOT NULL DEFAULT '',
+        awaiting_action TEXT,
+        last_dirs_json TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS telegram_reply_batches (
+        chat_id TEXT PRIMARY KEY,
+        display_path TEXT NOT NULL,
+        sent_count INTEGER NOT NULL DEFAULT 0,
+        queued_count INTEGER NOT NULL DEFAULT 0,
+        flush_at INTEGER NOT NULL
+      );
     `);
+
+    for (const colDef of [
+      "subpath TEXT NOT NULL DEFAULT ''",
+      'media_group_id TEXT',
+      'forwarded_from TEXT',
+      'reply_to_message_id INTEGER',
+      'reply_to_file TEXT',
+      'reply_to_media_group_id TEXT',
+    ]) {
+      try {
+        this.sql.exec(`ALTER TABLE telegram_items ADD COLUMN ${colDef}`);
+      } catch {
+        // Column already exists
+      }
+    }
   }
 
   private nowIso(): string {
@@ -274,13 +365,24 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
     }));
   }
 
+  private resolveDeviceVmSlug(device: { role: string; vmSlug?: string; name: string }): string | undefined {
+    if (device.role !== 'vm') return undefined;
+    if (device.vmSlug) return device.vmSlug;
+    return device.name.startsWith('vm:') ? device.name.slice(3) : device.name;
+  }
+
   private listVms(): VmRecord[] {
     const now = Date.now();
     const onlineVmSlugs = new Set(
       this.sql
-        .exec("SELECT vm_slug FROM devices WHERE role = 'vm' AND status != 'offline' AND revoked = 0 AND vm_slug IS NOT NULL")
+        .exec("SELECT name, vm_slug FROM devices WHERE role = 'vm' AND status != 'offline' AND revoked = 0")
         .toArray()
-        .map((d) => String(d.vm_slug))
+        .map((d) => {
+          if (d.vm_slug) return String(d.vm_slug);
+          const name = String(d.name ?? '');
+          return name.startsWith('vm:') ? name.slice(3) : name;
+        })
+        .filter(Boolean)
     );
     const rows = this.sql.exec('SELECT * FROM vms ORDER BY is_primary DESC, created_at DESC').toArray();
     return rows.map((r) => {
@@ -446,6 +548,283 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
     }));
   }
 
+  private listTelegramAllowedIds(): TelegramAllowedId[] {
+    const rows = this.sql
+      .exec('SELECT id, label, added_at FROM telegram_allowed_ids ORDER BY added_at DESC')
+      .toArray();
+    return rows.map((r) => ({
+      id: String(r.id),
+      label: r.label ? String(r.label) : undefined,
+      addedAt: String(r.added_at),
+    }));
+  }
+
+  private getTelegramConfigRow(): {
+    botTokenEnc?: string;
+    webhookSecret: string;
+    botUsername?: string;
+    botName?: string;
+    enabled: boolean;
+    folderName: string;
+    targetDeviceId?: string;
+    webhookUrl?: string;
+    updatedAt?: string;
+  } | null {
+    const row = this.sql.exec("SELECT * FROM telegram_config WHERE id = 'default'").toArray()[0];
+    if (!row) return null;
+    return {
+      botTokenEnc: row.bot_token_enc ? String(row.bot_token_enc) : undefined,
+      webhookSecret: String(row.webhook_secret),
+      botUsername: row.bot_username ? String(row.bot_username) : undefined,
+      botName: row.bot_name ? String(row.bot_name) : undefined,
+      enabled: Boolean(row.enabled),
+      folderName: row.folder_name ? String(row.folder_name) : 'TelContent',
+      targetDeviceId: row.target_device_id ? String(row.target_device_id) : undefined,
+      webhookUrl: row.webhook_url ? String(row.webhook_url) : undefined,
+      updatedAt: row.updated_at ? String(row.updated_at) : undefined,
+    };
+  }
+
+  private async getTelegramBotToken(): Promise<string | null> {
+    const row = this.getTelegramConfigRow();
+    if (!row?.botTokenEnc) return null;
+    const key = requireEncryptionKey(this.env.ENCRYPTION_KEY);
+    const data = await unsealSecret<{ botToken: string }>(row.botTokenEnc, key);
+    return data.botToken || null;
+  }
+
+  private getTelegramConfigPublic(): TelegramBotConfigPublic {
+    const row = this.getTelegramConfigRow();
+    return {
+      configured: Boolean(row?.botTokenEnc),
+      enabled: row ? row.enabled : true,
+      botUsername: row?.botUsername,
+      botName: row?.botName,
+      folderName: row?.folderName ?? 'TelContent',
+      targetDeviceId: row?.targetDeviceId,
+      webhookUrl: row?.webhookUrl,
+      allowedIds: this.listTelegramAllowedIds(),
+      updatedAt: row?.updatedAt,
+    };
+  }
+
+  private listTelegramItems(limit = 100): TelegramContentItem[] {
+    const rows = this.sql
+      .exec('SELECT * FROM telegram_items ORDER BY created_at DESC LIMIT ?', limit)
+      .toArray();
+    return rows.map((r) => ({
+      id: String(r.id),
+      telegramMessageId: Number(r.telegram_message_id),
+      senderId: String(r.sender_id),
+      senderUsername: r.sender_username ? String(r.sender_username) : undefined,
+      senderName: r.sender_name ? String(r.sender_name) : undefined,
+      chatId: String(r.chat_id),
+      contentType: String(r.content_type) as TelegramContentItem['contentType'],
+      text: r.text ? String(r.text) : undefined,
+      caption: r.caption ? String(r.caption) : undefined,
+      fileId: r.file_id ? String(r.file_id) : undefined,
+      fileName: r.file_name ? String(r.file_name) : undefined,
+      mimeType: r.mime_type ? String(r.mime_type) : undefined,
+      fileSize: r.file_size !== null && r.file_size !== undefined ? Number(r.file_size) : undefined,
+      mediaGroupId: r.media_group_id ? String(r.media_group_id) : undefined,
+      forwardedFrom: r.forwarded_from ? String(r.forwarded_from) : undefined,
+      replyToMessageId:
+        r.reply_to_message_id !== null && r.reply_to_message_id !== undefined
+          ? Number(r.reply_to_message_id)
+          : undefined,
+      replyToFile: r.reply_to_file ? String(r.reply_to_file) : undefined,
+      replyToMediaGroupId: r.reply_to_media_group_id ? String(r.reply_to_media_group_id) : undefined,
+      folderName: String(r.folder_name),
+      subpath: r.subpath ? String(r.subpath) : '',
+      targetDeviceId: r.target_device_id ? String(r.target_device_id) : undefined,
+      savedPath: r.saved_path ? String(r.saved_path) : undefined,
+      status: String(r.status) as TelegramContentItem['status'],
+      error: r.error ? String(r.error) : undefined,
+      createdAt: String(r.created_at),
+      deliveredAt: r.delivered_at ? String(r.delivered_at) : undefined,
+    }));
+  }
+
+  private getTelegramUserState(chatId: string): {
+    chatId: string;
+    currentSubpath: string;
+    awaitingAction: string | null;
+    lastDirs: string[];
+  } {
+    const row = this.sql
+      .exec('SELECT * FROM telegram_user_state WHERE chat_id = ?', chatId)
+      .toArray()[0];
+    if (!row) {
+      return { chatId, currentSubpath: '', awaitingAction: null, lastDirs: [] };
+    }
+    let lastDirs: string[] = [];
+    if (row.last_dirs_json) {
+      try {
+        const parsed = JSON.parse(String(row.last_dirs_json));
+        if (Array.isArray(parsed)) lastDirs = parsed.map(String);
+      } catch {
+        // ignore
+      }
+    }
+    return {
+      chatId,
+      currentSubpath: row.current_subpath ? String(row.current_subpath) : '',
+      awaitingAction: row.awaiting_action ? String(row.awaiting_action) : null,
+      lastDirs,
+    };
+  }
+
+  private saveTelegramUserState(
+    chatId: string,
+    patch: { currentSubpath?: string; awaitingAction?: string | null; lastDirs?: string[] }
+  ): void {
+    const cur = this.getTelegramUserState(chatId);
+    const nextSubpath = patch.currentSubpath !== undefined ? patch.currentSubpath : cur.currentSubpath;
+    const nextAction = patch.awaitingAction !== undefined ? patch.awaitingAction : cur.awaitingAction;
+    const nextDirs = patch.lastDirs !== undefined ? patch.lastDirs : cur.lastDirs;
+    this.sql.exec(
+      `INSERT OR REPLACE INTO telegram_user_state (chat_id, current_subpath, awaiting_action, last_dirs_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      chatId,
+      nextSubpath,
+      nextAction ?? null,
+      JSON.stringify(nextDirs),
+      this.nowIso()
+    );
+  }
+
+  private async callAgentTelegramRpc<T>(
+    deviceId: string,
+    msg: WorkerToAgentMessage,
+    requestId: string,
+    timeoutMs = 8000
+  ): Promise<T | null> {
+    return new Promise<T | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingTelegramRpc.delete(requestId);
+        resolve(null);
+      }, timeoutMs);
+
+      this.pendingTelegramRpc.set(requestId, (payload) => {
+        clearTimeout(timer);
+        resolve(payload as T);
+      });
+
+      const sent = this.sendToAgent(deviceId, msg);
+      if (!sent) {
+        clearTimeout(timer);
+        this.pendingTelegramRpc.delete(requestId);
+        resolve(null);
+      }
+    });
+  }
+
+  private async loadTelegramMenuForChat(
+    chatId: string,
+    folderName: string,
+    preferredDeviceId?: string
+  ): Promise<{ text: string; reply_markup: Record<string, unknown> }> {
+    const state = this.getTelegramUserState(chatId);
+    const target = this.resolveTelegramTargetDevice(preferredDeviceId);
+    if (!target) {
+      return buildFolderMenuPayload({
+        folderName,
+        currentSubpath: state.currentSubpath,
+        dirs: state.lastDirs,
+        serverOnline: false,
+      });
+    }
+
+    const requestId = this.newId('tgrpc');
+    const res = await this.callAgentTelegramRpc<{ dirs: string[]; error?: string }>(
+      target.id,
+      {
+        type: 'telegram:list_dirs',
+        requestId,
+        folderName,
+        subpath: state.currentSubpath,
+      },
+      requestId
+    );
+
+    if (!res) {
+      return buildFolderMenuPayload({
+        folderName,
+        currentSubpath: state.currentSubpath,
+        dirs: state.lastDirs,
+        serverOnline: true,
+        error: 'پاسخی از سرور دریافت نشد (Timeout).',
+      });
+    }
+
+    this.saveTelegramUserState(chatId, { lastDirs: res.dirs });
+    return buildFolderMenuPayload({
+      folderName,
+      currentSubpath: state.currentSubpath,
+      dirs: res.dirs,
+      serverOnline: true,
+      error: res.error,
+    });
+  }
+
+  private resolveTelegramTargetDevice(preferredDeviceId?: string): Device | undefined {
+    const devices = this.listDevices();
+    if (preferredDeviceId) {
+      return devices.find((d) => d.id === preferredDeviceId && d.status !== 'offline');
+    }
+    return devices.find((d) => d.role === 'vm' && d.status !== 'offline');
+  }
+
+  private deliverTelegramItem(item: TelegramContentItem): boolean {
+    const target = this.resolveTelegramTargetDevice(item.targetDeviceId);
+    if (!target) return false;
+    const sent = this.sendToAgent(target.id, {
+      type: 'telegram:deliver',
+      item: {
+        ...item,
+        targetDeviceId: target.id,
+      },
+    });
+    if (sent) {
+      this.sql.exec(
+        "UPDATE telegram_items SET status = 'delivering', target_device_id = ? WHERE id = ?",
+        target.id,
+        item.id
+      );
+    }
+    return sent;
+  }
+
+  private flushQueuedTelegramItems(deviceId: string): void {
+    const device = this.listDevices().find((d) => d.id === deviceId && d.status !== 'offline');
+    if (!device) return;
+    const cfg = this.getTelegramConfigRow();
+    const defaultTargetId = cfg?.targetDeviceId;
+    const queued = this.listTelegramItems(100).filter((item) => item.status === 'queued');
+    let changed = false;
+    for (const item of queued) {
+      const effectiveTarget = item.targetDeviceId ?? defaultTargetId;
+      const matches = effectiveTarget ? effectiveTarget === device.id : device.role === 'vm';
+      if (!matches) continue;
+      if (
+        this.sendToAgent(device.id, {
+          type: 'telegram:deliver',
+          item: { ...item, targetDeviceId: device.id },
+        })
+      ) {
+        this.sql.exec(
+          "UPDATE telegram_items SET status = 'delivering', target_device_id = ? WHERE id = ?",
+          device.id,
+          item.id
+        );
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.broadcastUi(this.buildStateSnapshot());
+    }
+  }
+
   private buildStateSnapshot(): WorkerToUiMessage {
     return {
       type: 'state:snapshot',
@@ -458,6 +837,8 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
       snapshots: this.listSnapshots(),
       jobs: this.listJobs(),
       alerts: this.listAlerts(),
+      telegramConfig: this.getTelegramConfigPublic(),
+      telegramItems: this.listTelegramItems(),
     };
   }
 
@@ -531,27 +912,38 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
     }
 
     const devices = this.listDevices();
-    const vmTargeted = new Set<JobType>(['account_save', 'account_switch', 'account_add', 'backup_vm', 'pull']);
+    const vmTargeted = new Set<JobType>([
+      'account_save',
+      'account_switch',
+      'account_add',
+      'backup_vm',
+      'pull',
+      'env_pull',
+      'snapshot_restore',
+      'restart_agy',
+    ]);
     const clientTargeted = new Set<JobType>(['provision_vm', 'migrate_vm', 'fast_start_vm', 'delete_vm']);
+    const serverOnlyJobs = new Set<JobType>(['pull', 'env_pull', 'snapshot_restore']);
 
     let effectiveJobType = params.jobType;
     let targetDevice: Device | undefined;
     if (params.deviceId) {
       targetDevice = devices.find((d) => d.id === params.deviceId && d.status !== 'offline');
     } else if (params.jobType === 'sync_all') {
+      const onlineClient = devices.find((d) => d.role === 'client' && d.status !== 'offline');
       const onlineVm = devices.find((d) => d.role === 'vm' && d.status !== 'offline');
-      if (onlineVm) {
-        targetDevice = onlineVm;
+      if (onlineClient) {
+        targetDevice = onlineClient;
         effectiveJobType = 'push';
-      } else {
-        targetDevice = devices.find((d) => d.role === 'client' && d.status !== 'offline');
-        effectiveJobType = 'pull';
+      } else if (onlineVm) {
+        targetDevice = onlineVm;
+        effectiveJobType = 'backup_vm';
       }
     } else if (vmTargeted.has(params.jobType)) {
       targetDevice =
         devices.find((d) => d.role === 'vm' && d.status !== 'offline' && (!params.targetId || d.vmSlug === params.targetId)) ??
         devices.find((d) => d.role === 'vm' && d.status !== 'offline');
-      if (!targetDevice && (params.jobType === 'backup_vm' || params.jobType === 'pull')) {
+      if (!targetDevice && params.jobType === 'backup_vm') {
         targetDevice = devices.find((d) => d.role === 'client' && d.status !== 'offline');
       }
     } else if (clientTargeted.has(params.jobType)) {
@@ -571,6 +963,13 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
       return {
         ok: false,
         error: hint,
+      };
+    }
+
+    if (targetDevice.role === 'client' && serverOnlyJobs.has(effectiveJobType)) {
+      return {
+        ok: false,
+        error: `Job '${effectiveJobType}' to client is disabled. Everything is kept on the server and backup; only client-to-server push is allowed.`,
       };
     }
 
@@ -595,10 +994,6 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
       job.startedAt,
       job.dryRun ? 1 : 0
     );
-
-    if (params.jobType === 'sync_all' && effectiveJobType === 'push') {
-      this.pendingSyncAll.add(job.id);
-    }
 
     if (job.type === 'migrate_vm') {
       const oldSlug = String(params.extraParams?.oldSlug ?? job.targetId ?? '');
@@ -742,8 +1137,17 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
           );
           const updated = this.listDevices().find((d) => d.id === deviceId);
           if (updated) {
-            if (updated.role === 'vm' && updated.vmSlug) {
-              this.sql.exec("UPDATE vms SET status = 'online' WHERE slug = ? AND status != 'provisioning'", updated.vmSlug);
+            const vmSlug = this.resolveDeviceVmSlug(updated);
+            if (vmSlug) {
+              if (agentMsg.data.type === 'agent:heartbeat' && typeof agentMsg.data.tmuxRunning === 'boolean') {
+                this.sql.exec(
+                  "UPDATE vms SET status = CASE WHEN status = 'provisioning' THEN status ELSE 'online' END, tmux_running = ? WHERE slug = ?",
+                  agentMsg.data.tmuxRunning ? 1 : 0,
+                  vmSlug
+                );
+              } else {
+                this.sql.exec("UPDATE vms SET status = 'online' WHERE slug = ? AND status != 'provisioning'", vmSlug);
+              }
             }
             this.broadcastUi({ type: 'event:device_update', device: updated });
           }
@@ -752,6 +1156,7 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
             for (const dr of deletedRows) {
               this.sendToAgent(deviceId, { type: 'account:delete', name: String(dr.name) });
             }
+            this.flushQueuedTelegramItems(deviceId);
             await this.broadcastSnapshot();
           }
           await this.checkExpiringVmsAndAutoMigrate();
@@ -798,18 +1203,8 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
             }
             if (this.pendingSyncAll.has(completedJobId)) {
               this.pendingSyncAll.delete(completedJobId);
-              if (job.status === 'succeeded') {
-                const onlineClient = this.listDevices().find((d) => d.role === 'client' && d.status !== 'offline');
-                if (onlineClient) {
-                  await this.dispatchJob({
-                    jobType: 'pull',
-                    targetId: job.targetId,
-                    deviceId: onlineClient.id,
-                    dryRun: job.dryRun,
-                  });
-                }
-              }
-            } else if (job.status === 'succeeded' && job.type === 'push') {
+            }
+            if (job.status === 'succeeded' && job.type === 'push') {
               const sourceDev = this.listDevices().find((d) => d.id === job.deviceId);
               if (sourceDev?.role === 'client') {
                 const onlineVm = this.listDevices().find((d) => d.role === 'vm' && d.status !== 'offline');
@@ -866,6 +1261,34 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
             entries: agentMsg.data.entries,
             error: agentMsg.data.error,
           });
+          break;
+        }
+        case 'telegram:deliver_result': {
+          this.sql.exec(
+            'UPDATE telegram_items SET status = ?, saved_path = ?, error = ?, delivered_at = ? WHERE id = ?',
+            agentMsg.data.status,
+            agentMsg.data.savedPath ?? null,
+            agentMsg.data.error ?? null,
+            agentMsg.data.deliveredAt,
+            agentMsg.data.itemId
+          );
+          this.broadcastUi(this.buildStateSnapshot());
+          break;
+        }
+        case 'telegram:dirs_result': {
+          const cb = this.pendingTelegramRpc.get(agentMsg.data.requestId);
+          if (cb) {
+            this.pendingTelegramRpc.delete(agentMsg.data.requestId);
+            cb({ dirs: agentMsg.data.dirs, error: agentMsg.data.error });
+          }
+          break;
+        }
+        case 'telegram:mkdir_result': {
+          const cb = this.pendingTelegramRpc.get(agentMsg.data.requestId);
+          if (cb) {
+            this.pendingTelegramRpc.delete(agentMsg.data.requestId);
+            cb({ ok: agentMsg.data.ok, subpath: agentMsg.data.subpath, error: agentMsg.data.error });
+          }
           break;
         }
         case 'state:report': {
@@ -999,8 +1422,9 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
         this.sql.exec("UPDATE devices SET status = 'offline' WHERE id = ?", deviceId);
         const updated = this.listDevices().find((d) => d.id === deviceId);
         if (updated) {
-          if (updated.role === 'vm' && updated.vmSlug) {
-            this.sql.exec("UPDATE vms SET status = 'offline' WHERE slug = ? AND status = 'online'", updated.vmSlug);
+          const vmSlug = this.resolveDeviceVmSlug(updated);
+          if (vmSlug) {
+            this.sql.exec("UPDATE vms SET status = 'offline', tmux_running = 0 WHERE slug = ? AND status = 'online'", vmSlug);
             await this.broadcastSnapshot();
           }
           this.broadcastUi({ type: 'event:device_update', device: updated });
@@ -1720,6 +2144,567 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
       });
     }
 
+    if (path === '/internal/telegram/config' && request.method === 'GET') {
+      return Response.json(this.getTelegramConfigPublic());
+    }
+
+    if (path === '/internal/telegram/config' && request.method === 'PUT') {
+      const body = (await request.json()) as {
+        botToken?: string;
+        enabled?: boolean;
+        folderName?: string;
+        targetDeviceId?: string | null;
+        publicOrigin?: string;
+      };
+      const existing = this.getTelegramConfigRow();
+      const folderName = body.folderName
+        ? FolderNameSchema.parse(body.folderName.trim())
+        : existing?.folderName ?? 'TelContent';
+      const enabled = body.enabled !== undefined ? Boolean(body.enabled) : existing?.enabled ?? true;
+      const targetDeviceId =
+        body.targetDeviceId === null
+          ? undefined
+          : body.targetDeviceId !== undefined
+            ? body.targetDeviceId || undefined
+            : existing?.targetDeviceId;
+
+      const webhookSecret = existing?.webhookSecret ?? toHex(randomBytes(16));
+      let botTokenEnc = existing?.botTokenEnc;
+      let botUsername = existing?.botUsername;
+      let botName = existing?.botName;
+      let webhookUrl = existing?.webhookUrl;
+
+      const rawToken = typeof body.botToken === 'string' ? body.botToken.trim() : '';
+      let activeToken: string | null = null;
+      if (rawToken) {
+        const me = await telegramApi<{ username?: string; first_name?: string }>(rawToken, 'getMe');
+        if (!me.ok || !me.result) {
+          return Response.json(
+            { error: me.description ?? 'Invalid Telegram bot token (getMe failed).' },
+            { status: 400 }
+          );
+        }
+        botUsername = me.result.username;
+        botName = me.result.first_name;
+        const encKey = requireEncryptionKey(this.env.ENCRYPTION_KEY);
+        botTokenEnc = await sealSecret({ botToken: rawToken }, encKey);
+        activeToken = rawToken;
+      } else if (existing?.botTokenEnc) {
+        activeToken = await this.getTelegramBotToken();
+      }
+
+      if (activeToken && body.publicOrigin) {
+        const desiredWebhook = `${body.publicOrigin.replace(/\/$/, '')}/api/telegram/webhook/${webhookSecret}`;
+        const wh = await telegramApi(activeToken, 'setWebhook', {
+          url: desiredWebhook,
+          allowed_updates: ['message', 'edited_message', 'callback_query'],
+        });
+        if (!wh.ok) {
+          return Response.json(
+            { error: wh.description ?? 'Failed to register Telegram webhook.' },
+            { status: 400 }
+          );
+        }
+        webhookUrl = desiredWebhook;
+      }
+
+      const now = this.nowIso();
+      this.sql.exec(
+        `INSERT OR REPLACE INTO telegram_config
+         (id, bot_token_enc, webhook_secret, bot_username, bot_name, enabled, folder_name, target_device_id, webhook_url, updated_at)
+         VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        botTokenEnc ?? null,
+        webhookSecret,
+        botUsername ?? null,
+        botName ?? null,
+        enabled ? 1 : 0,
+        folderName,
+        targetDeviceId ?? null,
+        webhookUrl ?? null,
+        now
+      );
+
+      this.broadcastUi(this.buildStateSnapshot());
+      return Response.json({ ok: true, config: this.getTelegramConfigPublic() });
+    }
+
+    if (path === '/internal/telegram/config' && request.method === 'DELETE') {
+      const token = await this.getTelegramBotToken().catch(() => null);
+      if (token) {
+        await telegramApi(token, 'deleteWebhook').catch(() => {});
+      }
+      this.sql.exec("DELETE FROM telegram_config WHERE id = 'default'");
+      this.broadcastUi(this.buildStateSnapshot());
+      return Response.json({ ok: true });
+    }
+
+    if (path === '/internal/telegram/allowed-ids' && request.method === 'POST') {
+      const body = (await request.json()) as { id?: string; label?: string };
+      const parsedId = TelegramIdSchema.safeParse(body.id ?? '');
+      if (!parsedId.success) {
+        return Response.json(
+          { error: parsedId.error.issues[0]?.message ?? 'Invalid Telegram ID' },
+          { status: 400 }
+        );
+      }
+      const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim().slice(0, 80) : null;
+      this.sql.exec(
+        'INSERT OR REPLACE INTO telegram_allowed_ids (id, label, added_at) VALUES (?, ?, ?)',
+        parsedId.data,
+        label,
+        this.nowIso()
+      );
+      this.broadcastUi(this.buildStateSnapshot());
+      return Response.json({ ok: true, allowedIds: this.listTelegramAllowedIds() });
+    }
+
+    if (path.startsWith('/internal/telegram/allowed-ids/') && request.method === 'DELETE') {
+      const id = decodeURIComponent(path.slice('/internal/telegram/allowed-ids/'.length));
+      this.sql.exec('DELETE FROM telegram_allowed_ids WHERE id = ?', id);
+      this.broadcastUi(this.buildStateSnapshot());
+      return Response.json({ ok: true, allowedIds: this.listTelegramAllowedIds() });
+    }
+
+    if (path === '/internal/telegram/items' && request.method === 'GET') {
+      return Response.json({ items: this.listTelegramItems() });
+    }
+
+    if (path === '/internal/telegram/items' && request.method === 'DELETE') {
+      this.sql.exec('DELETE FROM telegram_items');
+      this.broadcastUi(this.buildStateSnapshot());
+      return Response.json({ ok: true });
+    }
+
+    if (path.startsWith('/internal/telegram/items/') && path.endsWith('/retry') && request.method === 'POST') {
+      const id = decodeURIComponent(path.slice('/internal/telegram/items/'.length, -'/retry'.length));
+      const item = this.listTelegramItems(200).find((i) => i.id === id);
+      if (!item) return Response.json({ error: 'Item not found' }, { status: 404 });
+      this.sql.exec("UPDATE telegram_items SET status = 'queued', error = NULL WHERE id = ?", id);
+      const refreshed: TelegramContentItem = { ...item, status: 'queued', error: undefined };
+      const delivered = this.deliverTelegramItem(refreshed);
+      this.broadcastUi(this.buildStateSnapshot());
+      return Response.json({ ok: true, dispatched: delivered });
+    }
+
+    if (path.startsWith('/internal/telegram/items/') && request.method === 'DELETE') {
+      const id = decodeURIComponent(path.slice('/internal/telegram/items/'.length));
+      this.sql.exec('DELETE FROM telegram_items WHERE id = ?', id);
+      this.broadcastUi(this.buildStateSnapshot());
+      return Response.json({ ok: true });
+    }
+
+    if (path === '/internal/telegram/bot-token' && request.method === 'GET') {
+      const botToken = await this.getTelegramBotToken();
+      if (!botToken) return Response.json({ error: 'Bot not configured' }, { status: 404 });
+      return Response.json({ botToken });
+    }
+
+    if (path.startsWith('/internal/telegram/webhook/') && request.method === 'POST') {
+      const secret = decodeURIComponent(path.slice('/internal/telegram/webhook/'.length));
+      const cfg = this.getTelegramConfigRow();
+      if (!cfg || cfg.webhookSecret !== secret) {
+        return Response.json({ error: 'Unauthorized webhook' }, { status: 401 });
+      }
+      if (!cfg.enabled) {
+        return Response.json({ ok: true, ignored: 'disabled' });
+      }
+
+      let update: TelegramUpdate;
+      try {
+        update = (await request.json()) as TelegramUpdate;
+      } catch {
+        return Response.json({ error: 'Invalid JSON' }, { status: 400 });
+      }
+
+      const allowed = this.listTelegramAllowedIds();
+      const botToken = await this.getTelegramBotToken().catch(() => null);
+
+      // Handle interactive folder menu button callbacks
+      if (update.callback_query) {
+        const cq = update.callback_query;
+        const senderId = String(cq.from.id);
+        const chatId = String(cq.message?.chat.id ?? cq.from.id);
+        const isAllowed = allowed.some((a) => a.id === senderId || a.id === chatId);
+        if (!isAllowed) {
+          if (botToken) await answerTelegramCallback(botToken, cq.id, '⛔ دسترسی مجاز نیست');
+          return Response.json({ ok: true, ignored: 'unauthorized' });
+        }
+
+        const data = cq.data ?? '';
+        const state = this.getTelegramUserState(chatId);
+
+        if (data === 'tg:new') {
+          this.saveTelegramUserState(chatId, { awaitingAction: 'mkdir' });
+          if (botToken) {
+            await answerTelegramCallback(botToken, cq.id);
+            await sendTelegramReply(
+              botToken,
+              chatId,
+              `➕ نام پوشه جدید را بفرستید (مثلاً: taranekabiri یا taranekabiri/محصولات).\nبرای لغو /cancel را بفرستید.`
+            );
+          }
+          return Response.json({ ok: true });
+        }
+
+        let nextSubpath = state.currentSubpath;
+        if (data === 'tg:root') {
+          nextSubpath = '';
+        } else if (data === 'tg:up') {
+          const parts = state.currentSubpath.split('/').filter(Boolean);
+          parts.pop();
+          nextSubpath = parts.join('/');
+        } else if (data.startsWith('tg:cd:')) {
+          const idx = Number(data.slice('tg:cd:'.length));
+          const dirName = Number.isInteger(idx) ? state.lastDirs[idx] : undefined;
+          if (dirName) {
+            nextSubpath = sanitizeTelegramSubpath(
+              state.currentSubpath ? `${state.currentSubpath}/${dirName}` : dirName
+            );
+          }
+        }
+
+        this.saveTelegramUserState(chatId, { currentSubpath: nextSubpath, awaitingAction: null });
+        if (botToken) {
+          await answerTelegramCallback(botToken, cq.id);
+          const menu = await this.loadTelegramMenuForChat(chatId, cfg.folderName, cfg.targetDeviceId);
+          if (cq.message?.message_id) {
+            await editTelegramMessage(botToken, chatId, cq.message.message_id, menu.text, menu.reply_markup);
+          } else {
+            await sendTelegramReply(botToken, chatId, menu.text, menu.reply_markup);
+          }
+        }
+        return Response.json({ ok: true });
+      }
+
+      const msg = update.message ?? update.edited_message;
+      if (!msg) return Response.json({ ok: true });
+
+      const senderId = String(msg.from?.id ?? msg.chat.id);
+      const chatId = String(msg.chat.id);
+      const isAllowed = allowed.some((a) => a.id === senderId || a.id === chatId);
+      const trimmedText = typeof msg.text === 'string' ? msg.text.trim() : '';
+
+      if (!isAllowed) {
+        if (botToken && (trimmedText === '/start' || trimmedText === '/id')) {
+          await sendTelegramReply(
+            botToken,
+            chatId,
+            `⛔ Access denied.\nYour Telegram ID: ${senderId}\nAdd this ID in the remote-agy Telegram panel to authorize.`
+          );
+        }
+        return Response.json({ ok: true, ignored: 'unauthorized' });
+      }
+
+      const userState = this.getTelegramUserState(chatId);
+      const displayPath = userState.currentSubpath
+        ? `${cfg.folderName}/${userState.currentSubpath}`
+        : cfg.folderName;
+
+      if (trimmedText === '/id') {
+        if (botToken) {
+          await sendTelegramReply(
+            botToken,
+            chatId,
+            `✅ Your Telegram ID: ${senderId}\n📁 Current path: ${displayPath}`,
+            TELEGRAM_PERSISTENT_KEYBOARD
+          );
+        }
+        return Response.json({ ok: true });
+      }
+
+      if (trimmedText === '/cancel') {
+        this.saveTelegramUserState(chatId, { awaitingAction: null });
+        if (botToken) {
+          await sendTelegramReply(botToken, chatId, '❌ عملیات لغو شد.', TELEGRAM_PERSISTENT_KEYBOARD);
+        }
+        return Response.json({ ok: true });
+      }
+
+      if (trimmedText === '📍 مسیر فعلی' || trimmedText === '/pwd') {
+        if (botToken) {
+          await sendTelegramReply(
+            botToken,
+            chatId,
+            `📍 مسیر ذخیره فعلی:\n${displayPath}`,
+            TELEGRAM_PERSISTENT_KEYBOARD
+          );
+        }
+        return Response.json({ ok: true });
+      }
+
+      if (
+        trimmedText === '/start' ||
+        trimmedText === '/menu' ||
+        trimmedText === '/folders' ||
+        trimmedText === '📁 مدیریت پوشه‌ها'
+      ) {
+        this.saveTelegramUserState(chatId, { awaitingAction: null });
+        if (botToken) {
+          if (trimmedText === '/start') {
+            await sendTelegramReply(
+              botToken,
+              chatId,
+              `✅ بات متصل و آماده است (ID: ${senderId}).`,
+              TELEGRAM_PERSISTENT_KEYBOARD
+            );
+          }
+          const menu = await this.loadTelegramMenuForChat(chatId, cfg.folderName, cfg.targetDeviceId);
+          await sendTelegramReply(botToken, chatId, menu.text, menu.reply_markup);
+        }
+        return Response.json({ ok: true });
+      }
+
+      // Handle /cd <subpath> or /cd /
+      if (trimmedText.startsWith('/cd')) {
+        const arg = trimmedText.slice(3).trim();
+        const nextSub = !arg || arg === '/' ? '' : sanitizeTelegramSubpath(arg);
+        this.saveTelegramUserState(chatId, { currentSubpath: nextSub, awaitingAction: null });
+        if (botToken) {
+          const menu = await this.loadTelegramMenuForChat(chatId, cfg.folderName, cfg.targetDeviceId);
+          await sendTelegramReply(botToken, chatId, menu.text, menu.reply_markup);
+        }
+        return Response.json({ ok: true });
+      }
+
+      // Handle /mkdir <name> or awaiting_action === 'mkdir'
+      const isMkdirCmd = trimmedText.startsWith('/mkdir');
+      const mkdirArg = isMkdirCmd ? trimmedText.slice(6).trim() : trimmedText;
+      if ((isMkdirCmd || userState.awaitingAction === 'mkdir') && trimmedText && !trimmedText.startsWith('/') || isMkdirCmd) {
+        const rawInput = mkdirArg;
+        this.saveTelegramUserState(chatId, { awaitingAction: null });
+        if (!rawInput) {
+          if (botToken) {
+            await sendTelegramReply(botToken, chatId, '⚠️ نام پوشه خالی است. مثال: /mkdir taranekabiri');
+          }
+          return Response.json({ ok: true });
+        }
+        const combinedSubpath = sanitizeTelegramSubpath(
+          userState.currentSubpath ? `${userState.currentSubpath}/${rawInput}` : rawInput
+        );
+        if (!combinedSubpath) {
+          if (botToken) await sendTelegramReply(botToken, chatId, '⚠️ نام پوشه نامعتبر است.');
+          return Response.json({ ok: true });
+        }
+        const target = this.resolveTelegramTargetDevice(cfg.targetDeviceId);
+        if (!target) {
+          if (botToken) {
+            await sendTelegramReply(
+              botToken,
+              chatId,
+              '⚠️ سرور آفلاین است و امکان ساخت پوشه در این لحظه وجود ندارد.'
+            );
+          }
+          return Response.json({ ok: true });
+        }
+        const requestId = this.newId('tgmk');
+        const mkRes = await this.callAgentTelegramRpc<{ ok: boolean; subpath?: string; error?: string }>(
+          target.id,
+          {
+            type: 'telegram:mkdir',
+            requestId,
+            folderName: cfg.folderName,
+            subpath: combinedSubpath,
+          },
+          requestId
+        );
+        if (!mkRes || !mkRes.ok) {
+          if (botToken) {
+            await sendTelegramReply(
+              botToken,
+              chatId,
+              `⚠️ خطا در ساخت پوشه: ${mkRes?.error ?? 'سرور پاسخ نداد'}`
+            );
+          }
+          return Response.json({ ok: true });
+        }
+        this.saveTelegramUserState(chatId, { currentSubpath: mkRes.subpath ?? combinedSubpath });
+        if (botToken) {
+          const menu = await this.loadTelegramMenuForChat(chatId, cfg.folderName, cfg.targetDeviceId);
+          await sendTelegramReply(
+            botToken,
+            chatId,
+            `✅ پوشه ساخته و انتخاب شد: ${cfg.folderName}/${mkRes.subpath ?? combinedSubpath}\n\n${menu.text}`,
+            menu.reply_markup
+          );
+        }
+        return Response.json({ ok: true });
+      }
+
+      const extracted = extractTelegramContent(msg);
+      if (!extracted) {
+        return Response.json({ ok: true, ignored: 'unsupported_message' });
+      }
+
+      let replyToMediaGroupId = extracted.replyToMediaGroupId;
+      let replyToFile = extracted.replyToFile;
+      if (extracted.replyToMessageId && (!replyToMediaGroupId || !replyToFile)) {
+        const refRow = this.sql
+          .exec(
+            'SELECT media_group_id, file_name FROM telegram_items WHERE telegram_message_id = ? AND chat_id = ? ORDER BY created_at DESC LIMIT 1',
+            extracted.replyToMessageId,
+            extracted.chatId
+          )
+          .toArray()[0];
+        if (refRow) {
+          if (!replyToMediaGroupId && refRow.media_group_id) {
+            replyToMediaGroupId = String(refRow.media_group_id);
+          }
+          if (!replyToFile && refRow.file_name) {
+            replyToFile = String(refRow.file_name);
+          }
+        }
+      }
+
+      const item: TelegramContentItem = {
+        id: this.newId('tg'),
+        telegramMessageId: extracted.telegramMessageId,
+        senderId: extracted.senderId,
+        senderUsername: extracted.senderUsername,
+        senderName: extracted.senderName,
+        chatId: extracted.chatId,
+        contentType: extracted.contentType,
+        text: extracted.text,
+        caption: extracted.caption,
+        fileId: extracted.fileId,
+        fileName: extracted.fileName,
+        mimeType: extracted.mimeType,
+        fileSize: extracted.fileSize,
+        mediaGroupId: extracted.mediaGroupId,
+        forwardedFrom: extracted.forwardedFrom,
+        replyToMessageId: extracted.replyToMessageId,
+        replyToFile,
+        replyToMediaGroupId,
+        folderName: cfg.folderName,
+        subpath: userState.currentSubpath,
+        targetDeviceId: cfg.targetDeviceId,
+        status: 'queued',
+        createdAt: this.nowIso(),
+      };
+
+      this.sql.exec(
+        `INSERT INTO telegram_items
+         (id, telegram_message_id, sender_id, sender_username, sender_name, chat_id, content_type, text, caption, file_id, file_name, mime_type, file_size, media_group_id, forwarded_from, reply_to_message_id, reply_to_file, reply_to_media_group_id, folder_name, subpath, target_device_id, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        item.id,
+        item.telegramMessageId,
+        item.senderId,
+        item.senderUsername ?? null,
+        item.senderName ?? null,
+        item.chatId,
+        item.contentType,
+        item.text ?? null,
+        item.caption ?? null,
+        item.fileId ?? null,
+        item.fileName ?? null,
+        item.mimeType ?? null,
+        item.fileSize ?? null,
+        item.mediaGroupId ?? null,
+        item.forwardedFrom ?? null,
+        item.replyToMessageId ?? null,
+        item.replyToFile ?? null,
+        item.replyToMediaGroupId ?? null,
+        item.folderName,
+        item.subpath,
+        item.targetDeviceId ?? null,
+        item.status,
+        item.createdAt
+      );
+
+      const dispatched = this.deliverTelegramItem(item);
+      this.broadcastUi(this.buildStateSnapshot());
+
+      if (botToken) {
+        await this.queueTelegramBatchReply(chatId, displayPath, dispatched, botToken);
+      }
+
+      return Response.json({ ok: true, id: item.id, dispatched });
+    }
+
     return new Response('Not Found', { status: 404 });
+  }
+
+  private formatTelegramBatchReply(displayPath: string, sentCount: number, queuedCount: number): string {
+    if (sentCount > 0 && queuedCount === 0) {
+      return sentCount === 1
+        ? `📥 به سرور ارسال شد (${displayPath})`
+        : `📥 ${sentCount} مورد به سرور ارسال شد (${displayPath})`;
+    }
+    if (queuedCount > 0 && sentCount === 0) {
+      return queuedCount === 1
+        ? `⏳ در صف ارسال (${displayPath} — سرور آفلاین)`
+        : `⏳ ${queuedCount} مورد در صف ارسال (${displayPath} — سرور آفلاین)`;
+    }
+    return `📥 ${sentCount} مورد ارسال شد و ⏳ ${queuedCount} مورد در صف ماند (${displayPath})`;
+  }
+
+  private async queueTelegramBatchReply(
+    chatId: string,
+    displayPath: string,
+    dispatched: boolean,
+    botToken: string
+  ): Promise<void> {
+    const existing = this.sql
+      .exec('SELECT display_path, sent_count, queued_count FROM telegram_reply_batches WHERE chat_id = ?', chatId)
+      .toArray()[0];
+
+    let sentCount = dispatched ? 1 : 0;
+    let queuedCount = dispatched ? 0 : 1;
+
+    if (existing) {
+      const prevPath = String(existing.display_path);
+      const prevSent = Number(existing.sent_count);
+      const prevQueued = Number(existing.queued_count);
+      if (prevPath !== displayPath) {
+        await sendTelegramReply(botToken, chatId, this.formatTelegramBatchReply(prevPath, prevSent, prevQueued));
+      } else {
+        sentCount += prevSent;
+        queuedCount += prevQueued;
+      }
+    }
+
+    const flushAt = Date.now() + 5000;
+    this.sql.exec(
+      `INSERT OR REPLACE INTO telegram_reply_batches (chat_id, display_path, sent_count, queued_count, flush_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      chatId,
+      displayPath,
+      sentCount,
+      queuedCount,
+      flushAt
+    );
+
+    const nextRow = this.sql
+      .exec('SELECT MIN(flush_at) AS next_flush FROM telegram_reply_batches')
+      .toArray()[0];
+    const nextFlush = nextRow?.next_flush ? Number(nextRow.next_flush) : flushAt;
+    await this.ctx.storage.setAlarm(nextFlush);
+  }
+
+  override async alarm(): Promise<void> {
+    const now = Date.now();
+    const due = this.sql
+      .exec('SELECT * FROM telegram_reply_batches WHERE flush_at <= ?', now + 250)
+      .toArray();
+
+    if (due.length > 0) {
+      const botToken = await this.getTelegramBotToken().catch(() => null);
+      for (const row of due) {
+        const chatId = String(row.chat_id);
+        const displayPath = String(row.display_path);
+        const sentCount = Number(row.sent_count);
+        const queuedCount = Number(row.queued_count);
+        this.sql.exec('DELETE FROM telegram_reply_batches WHERE chat_id = ?', chatId);
+        if (botToken && (sentCount > 0 || queuedCount > 0)) {
+          await sendTelegramReply(botToken, chatId, this.formatTelegramBatchReply(displayPath, sentCount, queuedCount));
+        }
+      }
+    }
+
+    const nextRow = this.sql
+      .exec('SELECT MIN(flush_at) AS next_flush FROM telegram_reply_batches')
+      .toArray()[0];
+    if (nextRow?.next_flush !== null && nextRow?.next_flush !== undefined) {
+      await this.ctx.storage.setAlarm(Number(nextRow.next_flush));
+    }
   }
 }

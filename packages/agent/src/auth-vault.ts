@@ -11,6 +11,7 @@ import {
 } from '@remote-agy/core';
 import { atomicWriteFile, getRagyDir, readLocalConfig } from './config.js';
 import { commandExists, execCmd } from './exec.js';
+import { syncAndPurgeGeminiTombstones } from './gemini-sync.js';
 
 /**
  * Explicit allowlist of Antigravity / Gemini credential paths relative to $HOME.
@@ -208,6 +209,7 @@ export async function restartAgyTmux(
   await execCmd('tmux', ['kill-session', '-t', 'agy']).catch(() => {});
   await execCmd('pkill', ['-x', 'agy']).catch(() => {});
   await new Promise((r) => setTimeout(r, 500));
+  await syncAndPurgeGeminiTombstones(onLine).catch(() => {});
   const res = await execCmd('tmux', [
     'new-session',
     '-d',

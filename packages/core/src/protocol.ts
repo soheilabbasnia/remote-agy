@@ -11,6 +11,8 @@ import {
   R2BucketCredentialsSchema,
   R2BucketPublicSchema,
   SnapshotRecordSchema,
+  TelegramBotConfigPublicSchema,
+  TelegramContentItemSchema,
   VmRecordSchema,
 } from './schemas.js';
 
@@ -104,6 +106,28 @@ export const AgentToWorkerMessageSchema = z.discriminatedUnion('type', [
     ),
     error: z.string().optional(),
   }),
+  z.object({
+    type: z.literal('telegram:deliver_result'),
+    itemId: z.string(),
+    status: z.enum(['delivered', 'failed']),
+    savedPath: z.string().optional(),
+    error: z.string().optional(),
+    deliveredAt: z.string().datetime(),
+  }),
+  z.object({
+    type: z.literal('telegram:dirs_result'),
+    requestId: z.string(),
+    subpath: z.string(),
+    dirs: z.array(z.string()),
+    error: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('telegram:mkdir_result'),
+    requestId: z.string(),
+    subpath: z.string(),
+    ok: z.boolean(),
+    error: z.string().optional(),
+  }),
 ]);
 export type AgentToWorkerMessage = z.infer<typeof AgentToWorkerMessageSchema>;
 
@@ -140,6 +164,22 @@ export const WorkerToAgentMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('account:delete'),
     name: z.string(),
+  }),
+  z.object({
+    type: z.literal('telegram:deliver'),
+    item: TelegramContentItemSchema,
+  }),
+  z.object({
+    type: z.literal('telegram:list_dirs'),
+    requestId: z.string(),
+    folderName: z.string(),
+    subpath: z.string(),
+  }),
+  z.object({
+    type: z.literal('telegram:mkdir'),
+    requestId: z.string(),
+    folderName: z.string(),
+    subpath: z.string(),
   }),
   z.object({
     type: z.literal('ping'),
@@ -196,6 +236,8 @@ export const WorkerToUiMessageSchema = z.discriminatedUnion('type', [
     snapshots: z.array(SnapshotRecordSchema),
     jobs: z.array(JobRecordSchema),
     alerts: z.array(AlertRecordSchema),
+    telegramConfig: TelegramBotConfigPublicSchema.optional(),
+    telegramItems: z.array(TelegramContentItemSchema).default([]),
   }),
   z.object({
     type: z.literal('event:job_log'),

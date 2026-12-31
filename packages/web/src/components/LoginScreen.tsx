@@ -62,8 +62,39 @@ export function LoginScreen({ theme, onToggleTheme, onLoginSuccess }: LoginScree
         }}
       >
         <div className="space-y-1">
-          <div className="font-mono text-lg font-semibold tracking-tight">
-            remote-agy <span style={{ color: 'var(--text-muted)' }}>v2.0</span>
+          <div className="inline-flex items-center gap-2 font-mono text-lg font-semibold tracking-tight">
+            <svg
+              className="w-5 h-5 shrink-0"
+              viewBox="0 0 32 32"
+              fill="none"
+              aria-hidden="true"
+            >
+              <rect
+                x="1"
+                y="1"
+                width="30"
+                height="30"
+                rx="7"
+                stroke="currentColor"
+                strokeOpacity="0.25"
+                strokeWidth="1.5"
+              />
+              <path
+                d="M9 11.5L14 16L9 20.5"
+                stroke="currentColor"
+                strokeWidth="2.25"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M16 20.5H23"
+                stroke="currentColor"
+                strokeWidth="2.25"
+                strokeLinecap="round"
+              />
+              <circle cx="21.5" cy="11.5" r="2.25" fill="currentColor" />
+            </svg>
+            remote-agy
           </div>
           <p className="text-xs font-mono" style={{ color: 'var(--text-secondary)' }}>
             Control Plane Authentication

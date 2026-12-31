@@ -5,12 +5,13 @@ import { LiveConsoleDrawer } from './components/LiveConsoleDrawer.js';
 import { LoginScreen } from './components/LoginScreen.js';
 import { OverviewView } from './components/OverviewView.js';
 import { ProjectsView } from './components/ProjectsView.js';
+import { TelegramView } from './components/TelegramView.js';
 import { TopBar } from './components/TopBar.js';
 import { VmsAccountsView } from './components/VmsAccountsView.js';
 import { apiFetch, clearSessionToken } from './lib/api.js';
 import { useControlPlane } from './lib/store.js';
 
-type NavView = 'overview' | 'projects' | 'vms';
+type NavView = 'overview' | 'projects' | 'vms' | 'telegram';
 type AuthState = 'checking' | 'unauthenticated' | 'authenticated';
 
 export function App() {
@@ -89,6 +90,7 @@ export function App() {
     { id: 'overview', label: 'Overview' },
     { id: 'projects', label: 'Projects & Env' },
     { id: 'vms', label: 'VMs, Accounts & Storage' },
+    { id: 'telegram', label: 'Telegram' },
   ];
 
   if (authState === 'checking') {
@@ -223,6 +225,21 @@ export function App() {
                 saveGitHubVault={cp.saveGitHubVault}
               />
             )}
+
+            {view === 'telegram' && (
+              <TelegramView
+                config={cp.state.telegramConfig}
+                items={cp.state.telegramItems}
+                devices={cp.state.devices}
+                onSaveConfig={cp.saveTelegramConfig}
+                onDisconnectBot={cp.disconnectTelegramBot}
+                onAddAllowedId={cp.addTelegramAllowedId}
+                onRemoveAllowedId={cp.removeTelegramAllowedId}
+                onRetryItem={cp.retryTelegramItem}
+                onDeleteItem={cp.deleteTelegramItem}
+                onClearItems={cp.clearTelegramItems}
+              />
+            )}
           </div>
         </main>
       </div>
@@ -237,7 +254,7 @@ export function App() {
 
       {/* Mobile Bottom Navigation */}
       <nav
-        className="md:hidden h-14 border-t grid grid-cols-3 shrink-0"
+        className="md:hidden h-14 border-t grid grid-cols-4 shrink-0"
         style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
       >
         {navItems.map((item) => {

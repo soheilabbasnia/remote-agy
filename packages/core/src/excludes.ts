@@ -61,6 +61,7 @@ export const GEMINI_SPECIFIC_EXCLUDES: readonly string[] = [
   '*.db-wal',
   '*.db-shm',
   'config/skills/**/.git',
+  'config/skills-disabled',
 ];
 
 export function generateResticExcludes(

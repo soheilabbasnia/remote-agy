@@ -8,6 +8,7 @@ describe('excludes', () => {
     expect(patterns).toContain('antigravity/cache');
     expect(patterns).toContain('*.db-wal');
     expect(patterns).toContain('config/skills/**/.git');
+    expect(patterns).toContain('config/skills-disabled');
   });
 
   it('omits gemini-specific excludes when target is project', () => {

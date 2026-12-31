@@ -287,6 +287,14 @@ export function VmsAccountsView({
                     </button>
                     <button
                       type="button"
+                      onClick={() => onDispatchJob('restart_agy', vm.slug, { slug: vm.slug })}
+                      className="px-2.5 py-1.5 text-sm font-mono rounded border"
+                      style={{ backgroundColor: 'var(--btn-sec-bg)', borderColor: 'var(--btn-sec-border)', color: 'var(--btn-sec-text)' }}
+                    >
+                      Restart agy
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => onDispatchJob('backup_vm', vm.slug, { slug: vm.slug })}
                       className="px-2.5 py-1.5 text-sm font-mono rounded border"
                       style={{ backgroundColor: 'var(--btn-sec-bg)', borderColor: 'var(--btn-sec-border)', color: 'var(--btn-sec-text)' }}

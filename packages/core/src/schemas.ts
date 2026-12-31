@@ -62,7 +62,7 @@ export const VmRecordSchema = z.object({
   primary: z.boolean().default(false),
   createdAt: z.string().datetime(),
   expiresAt: z.string().datetime(),
-  backupIntervalMin: z.union([z.literal(30), z.literal(60)]).default(30),
+  backupIntervalMin: z.union([z.literal(30), z.literal(60), z.literal(180)]).default(180),
   activeAccount: ProfileNameSchema.optional(),
   agyPatched: z.boolean().default(false),
   tmuxRunning: z.boolean().default(false),
@@ -217,6 +217,7 @@ export const JobTypeSchema = z.enum([
   'snapshot_restore',
   'r2_connect',
   'delete_vm',
+  'restart_agy',
 ]);
 export type JobType = z.infer<typeof JobTypeSchema>;
 
@@ -304,3 +305,82 @@ export const LocalConfigSchema = z.object({
   lastSyncedAt: z.string().datetime().optional(),
 });
 export type LocalConfig = z.infer<typeof LocalConfigSchema>;
+
+export const FolderNameSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/, 'Folder name may only contain letters, numbers, dots, underscores, and hyphens.');
+
+export const TelegramIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^-?\d+$/, 'Telegram ID must be a numeric user or chat ID.');
+
+export const TelegramAllowedIdSchema = z.object({
+  id: TelegramIdSchema,
+  label: z.string().max(80).optional(),
+  addedAt: z.string().datetime(),
+});
+export type TelegramAllowedId = z.infer<typeof TelegramAllowedIdSchema>;
+
+export const TelegramBotConfigPublicSchema = z.object({
+  configured: z.boolean().default(false),
+  enabled: z.boolean().default(true),
+  botUsername: z.string().optional(),
+  botName: z.string().optional(),
+  folderName: FolderNameSchema.default('TelContent'),
+  targetDeviceId: z.string().optional(),
+  webhookUrl: z.string().optional(),
+  allowedIds: z.array(TelegramAllowedIdSchema).default([]),
+  updatedAt: z.string().datetime().optional(),
+});
+export type TelegramBotConfigPublic = z.infer<typeof TelegramBotConfigPublicSchema>;
+
+export const TelegramContentTypeSchema = z.enum([
+  'text',
+  'photo',
+  'document',
+  'video',
+  'audio',
+  'voice',
+  'animation',
+  'video_note',
+  'sticker',
+]);
+export type TelegramContentType = z.infer<typeof TelegramContentTypeSchema>;
+
+export const TelegramContentStatusSchema = z.enum(['queued', 'delivering', 'delivered', 'failed']);
+export type TelegramContentStatus = z.infer<typeof TelegramContentStatusSchema>;
+
+export const TelegramContentItemSchema = z.object({
+  id: z.string().min(1),
+  telegramMessageId: z.number().int(),
+  senderId: z.string().min(1),
+  senderUsername: z.string().optional(),
+  senderName: z.string().optional(),
+  chatId: z.string().min(1),
+  contentType: TelegramContentTypeSchema,
+  text: z.string().optional(),
+  caption: z.string().optional(),
+  fileId: z.string().optional(),
+  fileName: z.string().optional(),
+  mimeType: z.string().optional(),
+  fileSize: z.number().int().nonnegative().optional(),
+  mediaGroupId: z.string().optional(),
+  forwardedFrom: z.string().optional(),
+  replyToMessageId: z.number().int().optional(),
+  replyToFile: z.string().optional(),
+  replyToMediaGroupId: z.string().optional(),
+  folderName: FolderNameSchema.default('TelContent'),
+  subpath: z.string().max(512).default(''),
+  targetDeviceId: z.string().optional(),
+  savedPath: z.string().optional(),
+  status: TelegramContentStatusSchema.default('queued'),
+  error: z.string().optional(),
+  createdAt: z.string().datetime(),
+  deliveredAt: z.string().datetime().optional(),
+});
+export type TelegramContentItem = z.infer<typeof TelegramContentItemSchema>;

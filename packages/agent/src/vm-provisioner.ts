@@ -1,5 +1,8 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   DeviceIdentity,
   LocalConfig,
@@ -10,14 +13,15 @@ import {
 } from '@remote-agy/core';
 import { readDeviceIdentity, readLocalConfig } from './config.js';
 import { execCmd } from './exec.js';
-import { buildExpandedPath, resolveFreestyleBinary } from './prereqs.js';
+import { buildExpandedPath, resolveFreestyleBinary, UNISON_VERSION } from './prereqs.js';
+import { buildCaptureAptBaselineScript } from './vm-packages.js';
 
 export interface ProvisionVmOptions {
   slug: string;
   snapshot?: string;
   team?: string;
   freestyleApiKey?: string;
-  backupIntervalMin?: 30 | 60;
+  backupIntervalMin?: 30 | 60 | 180;
   force?: boolean;
   workerUrl?: string;
   originalHome?: string;
@@ -82,9 +86,11 @@ async function installRagyBinaryOnVm(
   slug: string,
   opts: Pick<ProvisionVmOptions, 'freestyleApiKey' | 'onLine' | 'signal'>
 ): Promise<void> {
-  // Locate the monorepo root relative to compiled dist/ or src/
-  const cliEntry = path.resolve(process.argv[1] || '');
-  const repoRoot = path.resolve(path.dirname(cliEntry), '..', '..', '..');
+  // Locate the monorepo root relative to compiled dist/ or src/ (dereferencing ~/.local/bin/ragy symlink)
+  const rawEntry = process.argv[1]
+    ? await fs.realpath(path.resolve(process.argv[1])).catch(() => path.resolve(process.argv[1]!))
+    : fileURLToPath(import.meta.url);
+  const repoRoot = path.resolve(path.dirname(rawEntry), '..', '..', '..');
 
   const tmpTar = path.join(os.tmpdir(), `ragy-bundle-${toHex(randomBytes(6))}.tar.gz`);
   const fileTar = await execCmd('tar', [
@@ -99,7 +105,6 @@ async function installRagyBinaryOnVm(
     'packages/agent/dist',
   ]);
   if (fileTar.exitCode === 0) {
-    const fs = await import('node:fs/promises');
     const stat = await fs.stat(tmpTar).catch(() => null);
     const verifyTar = await execCmd('tar', ['-tzf', tmpTar]);
     if (!stat || stat.size === 0 || verifyTar.exitCode !== 0) {
@@ -113,13 +118,31 @@ async function installRagyBinaryOnVm(
 
     const buf = await fs.readFile(tmpTar);
     await fs.rm(tmpTar, { force: true }).catch(() => {});
+    const bundleHash = createHash('sha256').update(buf).digest('hex').slice(0, 16);
+
+    const hashCheck = await vmExec(
+      slug,
+      `if [ -x "$HOME/.local/bin/ragy" ] && [ "$(cat "$HOME/.ragy/app/.bundle-hash" 2>/dev/null || true)" = "${bundleHash}" ]; then echo MATCH; fi`,
+      opts
+    );
+    if (hashCheck.stdout.includes('MATCH')) {
+      opts.onLine?.('system', `[vm] ragy bundle (${bundleHash}) already up-to-date on '${slug}'. Skipping upload.`);
+      return;
+    }
+
     const b64 = buf.toString('base64');
+    const CHUNK_SIZE = 32_768;
+    const totalChunks = Math.ceil(b64.length / CHUNK_SIZE);
+    const sizeKb = Math.round(buf.length / 1024);
+    opts.onLine?.('system', `[vm] Uploading ragy bundle (${sizeKb} KB, ${totalChunks} chunks)...`);
 
     // Transfer in 32KB chunks via heredoc so we never hit E2BIG or truncated stdin over Freestyle RPC
     await vmExec(slug, 'rm -f /tmp/ragy-bundle.b64 /tmp/ragy-bundle.tar.gz && mkdir -p "$HOME/.ragy/app" "$HOME/.local/bin"', opts);
-    const CHUNK_SIZE = 32_768;
-    for (let offset = 0; offset < b64.length; offset += CHUNK_SIZE) {
+    for (let offset = 0, idx = 1; offset < b64.length; offset += CHUNK_SIZE, idx++) {
       const chunk = b64.slice(offset, offset + CHUNK_SIZE);
+      if (idx === 1 || idx === totalChunks || idx % 4 === 0) {
+        opts.onLine?.('system', `[vm] Uploading ragy bundle chunk ${idx}/${totalChunks}...`);
+      }
       const appendRes = await vmExec(
         slug,
         `cat <<'RAGY_B64_EOF' >> /tmp/ragy-bundle.b64\n${chunk}\nRAGY_B64_EOF`,
@@ -134,6 +157,7 @@ async function installRagyBinaryOnVm(
       }
     }
 
+    opts.onLine?.('system', '[vm] Extracting ragy bundle & installing dependencies...');
     let extractRes = await vmExec(
       slug,
       'tr -d "\\r\\n" < /tmp/ragy-bundle.b64 | base64 -d > /tmp/ragy-bundle.tar.gz && tar -xzf /tmp/ragy-bundle.tar.gz -C "$HOME/.ragy/app" && rm -f /tmp/ragy-bundle.b64 /tmp/ragy-bundle.tar.gz',
@@ -188,11 +212,11 @@ async function installRagyBinaryOnVm(
       'sudo ln -sf "$HOME/.ragy/app/packages/agent/dist/cli.js" /usr/local/bin/ragy 2>/dev/null || true',
       'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"',
       'command -v ragy >/dev/null 2>&1',
+      `printf '%s' '${bundleHash}' > "$HOME/.ragy/app/.bundle-hash"`,
     ].join('\n');
     const res = await vmExec(slug, installScript, opts);
     if (res.exitCode === 0) return;
   } else {
-    const fs = await import('node:fs/promises');
     await fs.rm(tmpTar, { force: true }).catch(() => {});
   }
 
@@ -216,6 +240,7 @@ export function buildVmReadyCheckScript(): string {
     'NODE_MAJOR=$(node -v 2>/dev/null | sed -E \'s/^v([0-9]+).*/\\1/\' || true)',
     '[ -x "$HOME/.local/bin/agy" ]',
     '[ -x "$HOME/.local/bin/ragy" ]',
+    `([ -x "$HOME/.local/bin/unison" ] && "$HOME/.local/bin/unison" -version 2>/dev/null | grep -q "${UNISON_VERSION}")`,
     '[ "${NODE_MAJOR:-0}" -ge 20 ]',
     'command -v git >/dev/null 2>&1',
     'command -v tmux >/dev/null 2>&1',
@@ -224,6 +249,7 @@ export function buildVmReadyCheckScript(): string {
     '(command -v crontab >/dev/null 2>&1 || command -v cron >/dev/null 2>&1 || [ -x /usr/sbin/cron ])',
     'command -v python3 >/dev/null 2>&1',
     'command -v restic >/dev/null 2>&1',
+    'command -v rsync >/dev/null 2>&1',
     'command -v gh >/dev/null 2>&1',
   ].join(' && ') + ' && echo READY || echo INIT';
 }
@@ -240,13 +266,13 @@ export function buildVmDependencyInstallScript(): string {
     'export NEEDRESTART_MODE=a',
     'if command -v apt-get >/dev/null 2>&1; then',
     '  $SUDO apt-get update -qq',
-    '  $SUDO apt-get install -y -qq git tmux curl unzip cron ca-certificates gnupg python3 restic',
+    '  $SUDO apt-get install -y -qq git tmux curl unzip cron ca-certificates gnupg python3 restic rsync',
     'elif command -v dnf >/dev/null 2>&1; then',
-    '  $SUDO dnf install -y git tmux curl unzip cronie ca-certificates gnupg2 python3 restic gh',
+    '  $SUDO dnf install -y git tmux curl unzip cronie ca-certificates gnupg2 python3 restic rsync gh',
     'elif command -v pacman >/dev/null 2>&1; then',
-    '  $SUDO pacman -S --noconfirm --needed git tmux curl unzip cronie ca-certificates gnupg python restic github-cli',
+    '  $SUDO pacman -S --noconfirm --needed git tmux curl unzip cronie ca-certificates gnupg python restic rsync github-cli',
     'elif command -v apk >/dev/null 2>&1; then',
-    '  $SUDO apk add --no-cache git tmux curl unzip dcron ca-certificates gnupg python3 restic github-cli bash',
+    '  $SUDO apk add --no-cache git tmux curl unzip dcron ca-certificates gnupg python3 restic rsync github-cli bash',
     'fi',
     'NODE_MAJOR=$(node -v 2>/dev/null | sed -E \'s/^v([0-9]+).*/\\1/\' || true)',
     'if [ "${NODE_MAJOR:-0}" -lt 20 ]; then',
@@ -268,6 +294,19 @@ export function buildVmDependencyInstallScript(): string {
     '  $SUDO chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg',
     '  echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | $SUDO tee /etc/apt/sources.list.d/github-cli.list >/dev/null',
     '  $SUDO apt-get update -qq && $SUDO apt-get install -y -qq gh',
+    'fi',
+    `if [ ! -x "$HOME/.local/bin/unison" ] || ! "$HOME/.local/bin/unison" -version 2>/dev/null | grep -q "${UNISON_VERSION}"; then`,
+    '  UNISON_ARCH=$(uname -m)',
+    '  case "$UNISON_ARCH" in',
+    `    x86_64|amd64) UNISON_ASSET="unison-${UNISON_VERSION}-ubuntu-x86_64-static.tar.gz" ;;`,
+    `    *) echo "Unsupported VM architecture for Unison ${UNISON_VERSION}: $UNISON_ARCH" >&2; exit 1 ;;`,
+    '  esac',
+    '  mkdir -p "$HOME/.local/bin"',
+    '  TMP_UNISON_DIR=$(mktemp -d)',
+    `  curl -fsSL "https://github.com/bcpierce00/unison/releases/download/v${UNISON_VERSION}/\${UNISON_ASSET}" -o "\${TMP_UNISON_DIR}/unison.tar.gz"`,
+    '  tar -xzf "${TMP_UNISON_DIR}/unison.tar.gz" -C "${TMP_UNISON_DIR}" bin/unison',
+    '  install -m 755 "${TMP_UNISON_DIR}/bin/unison" "$HOME/.local/bin/unison"',
+    '  rm -rf "${TMP_UNISON_DIR}"',
     'fi',
     'if [ ! -x "$HOME/.local/bin/agy" ] && ! command -v agy >/dev/null 2>&1; then',
     '  curl -fsSL https://antigravity.google/cli/install.sh | bash',
@@ -344,21 +383,44 @@ export async function provisionFreestyleVm(opts: ProvisionVmOptions): Promise<vo
     if (readyCheck.stdout.includes('READY')) {
       onLine?.('system', `[vm] '${slug}' already provisioned. Running Fast Start...`);
       await installRagyBinaryOnVm(slug, opts);
+      onLine?.('system', '[vm] Verifying agy patch & stopping stale sessions...');
       await vmExec(
         slug,
-        'tmux kill-session -t ragyd 2>/dev/null || true; pkill -f "ragy.*daemon start" 2>/dev/null || true',
+        'tmux kill-session -t ragyd 2>/dev/null || true; pkill -f "ragy.*daemon start" 2>/dev/null || true; pkill -f "cli\\.js daemon start" 2>/dev/null || true; tmux kill-session -t agy 2>/dev/null || true; pkill -x agy 2>/dev/null || true',
         opts
       );
-      await ensureAgyPatchedOnVm(slug, opts);
+      const localCfgFast = await readLocalConfig();
+      if (localCfgFast.resticPassword || localCfgFast.vaultMasterKey) {
+        const patchCfgB64 = Buffer.from(
+          JSON.stringify({
+            resticPassword: localCfgFast.resticPassword,
+            vaultMasterKey: localCfgFast.vaultMasterKey,
+          }),
+          'utf8'
+        ).toString('base64');
+        await vmExec(
+          slug,
+          `node -e 'const fs=require("fs"),p=process.env.HOME+"/.ragy/config.json";let c={};try{c=JSON.parse(fs.readFileSync(p,"utf8"))}catch{};const u=JSON.parse(Buffer.from("${patchCfgB64}","base64").toString("utf8"));if(u.resticPassword)c.resticPassword=u.resticPassword;if(u.vaultMasterKey)c.vaultMasterKey=u.vaultMasterKey;fs.writeFileSync(p,JSON.stringify(c,null,2)+"\\n",{mode:0o600});'`,
+          opts
+        );
+      }
+      try {
+        await ensureAgyPatchedOnVm(slug, opts);
+      } catch (err) {
+        onLine?.(
+          'system',
+          `[vm] Warning: agy patcher skipped (${err instanceof Error ? err.message : String(err)}).`
+        );
+      }
       onLine?.('system', '[vm] Running ragy pull --non-interactive to restore projects & ~/.gemini...');
       await vmExec(slug, '"$HOME/.local/bin/ragy" pull --non-interactive || true', opts);
-      await vmExec(slug, 'tmux kill-session -t agy 2>/dev/null || true; pkill -x agy 2>/dev/null || true', opts);
-      await startVmServices(slug, opts.backupIntervalMin ?? 30, opts);
+      onLine?.('system', '[vm] Starting VM services (ragyd, cron, tmux agy)...');
+      await startVmServices(slug, opts.backupIntervalMin ?? 180, opts);
       return;
     }
   }
 
-  onLine?.('system', '[vm 2/8] Installing dependencies (git, tmux, curl, unzip, cron, python3, restic, gh, Node.js 20+, agy, ragy)...');
+  onLine?.('system', '[vm 2/8] Installing dependencies (git, tmux, curl, unzip, cron, python3, restic, rsync, unison, gh, Node.js 20+, agy, ragy)...');
   const installScript = buildVmDependencyInstallScript();
 
   const instRes = await vmExec(slug, installScript, opts);
@@ -371,6 +433,7 @@ export async function provisionFreestyleVm(opts: ProvisionVmOptions): Promise<vo
   }
 
   await installRagyBinaryOnVm(slug, opts);
+  await vmExec(slug, buildCaptureAptBaselineScript(), opts);
 
   onLine?.('system', '[vm 3/8] Bootstrapping VM agent with Control Plane...');
   const localCfg = await readLocalConfig();
@@ -523,10 +586,17 @@ export async function provisionFreestyleVm(opts: ProvisionVmOptions): Promise<vo
   );
 
   onLine?.('system', '[vm 7/8] Verifying open-antigravity-patcher on ~/.local/bin/agy...');
-  await ensureAgyPatchedOnVm(slug, opts);
+  try {
+    await ensureAgyPatchedOnVm(slug, opts);
+  } catch (err) {
+    onLine?.(
+      'system',
+      `[vm] Warning: agy patcher skipped (${err instanceof Error ? err.message : String(err)}).`
+    );
+  }
 
   onLine?.('system', '[vm 8/8] Configuring flock-locked backup cron & starting tmux session agy...');
-  await startVmServices(slug, opts.backupIntervalMin ?? 30, opts);
+  await startVmServices(slug, opts.backupIntervalMin ?? 180, opts);
 }
 
 export async function ensureAgyPatchedOnVm(
@@ -539,7 +609,7 @@ export async function ensureAgyPatchedOnVm(
     'mkdir -p "$HOME/.ragy"',
     'if [ -d "${PATCHER_DIR}/.git" ]; then',
     '  git -C "$PATCHER_DIR" remote set-url origin https://github.com/trustybird/AvenCores-open-antigravity-patcher.git',
-    '  git -C "$PATCHER_DIR" pull --ff-only',
+    '  git -C "$PATCHER_DIR" pull --ff-only >/dev/null 2>&1 || true',
     'else',
     '  rm -rf "$PATCHER_DIR"',
     '  git clone --depth=1 https://github.com/trustybird/AvenCores-open-antigravity-patcher.git "$PATCHER_DIR"',
@@ -570,19 +640,16 @@ export async function ensureAgyPatchedOnVm(
   }
 }
 
-async function startVmServices(
-  slug: string,
-  intervalMin: 30 | 60,
-  opts: Pick<ProvisionVmOptions, 'freestyleApiKey' | 'onLine' | 'signal'>
-): Promise<void> {
-  const cronExpr = intervalMin === 60 ? '0 * * * *' : '*/30 * * * *';
-  const script = [
+export function buildVmStartServicesScript(intervalMin: 30 | 60 | 180): string {
+  const cronExpr =
+    intervalMin === 180 ? '0 */3 * * *' : intervalMin === 60 ? '0 * * * *' : '*/30 * * * *';
+  return [
     'export PATH="$HOME/.local/bin:$PATH"',
     'sudo loginctl enable-linger "$USER" >/dev/null 2>&1 || true',
     'sudo service cron start >/dev/null 2>&1 || true',
     'if [ -x "$HOME/.local/bin/ragy" ]; then',
-    `  CRON_LINE="${cronExpr} flock -n /tmp/ragy-backup.lock $HOME/.local/bin/ragy sync --non-interactive >> $HOME/.ragy/backup.log 2>&1"`,
-    '  (crontab -l 2>/dev/null | grep -v "ragy sync"; echo "$CRON_LINE") | crontab -',
+    `  CRON_LINE="${cronExpr} flock -n /tmp/ragy-backup.lock $HOME/.local/bin/ragy push --non-interactive >> $HOME/.ragy/backup.log 2>&1"`,
+    '  (crontab -l 2>/dev/null | grep -vE "ragy (sync|push)"; echo "$CRON_LINE") | crontab -',
     '  mkdir -p "$HOME/.ragy"',
     '  if ! tmux has-session -t ragyd 2>/dev/null && ! pgrep -f "ragy.*daemon start" >/dev/null 2>&1; then',
     '    tmux new-session -d -s ragyd "\\"$HOME/.local/bin/ragy\\" daemon start >> \\"$HOME/.ragy/daemon.log\\" 2>&1"',
@@ -603,7 +670,14 @@ async function startVmServices(
     '  echo "[tmux] Started session agy running: agy --remote-control (auto-restart)"',
     'fi',
   ].join('\n');
-  await vmExec(slug, script, opts);
+}
+
+async function startVmServices(
+  slug: string,
+  intervalMin: 30 | 60 | 180,
+  opts: Pick<ProvisionVmOptions, 'freestyleApiKey' | 'onLine' | 'signal'>
+): Promise<void> {
+  await vmExec(slug, buildVmStartServicesScript(intervalMin), opts);
 }
 
 export async function getVmLiveStatus(
@@ -616,7 +690,7 @@ export async function getVmLiveStatus(
     [
       'echo "User: $(whoami) | Home: $HOME"',
       'if tmux has-session -t agy 2>/dev/null; then echo "tmux [agy]: RUNNING"; else echo "tmux [agy]: NOT RUNNING"; fi',
-      'echo "Cron:"; crontab -l 2>/dev/null | grep "ragy sync" || echo "  (none)"',
+      'echo "Cron:"; crontab -l 2>/dev/null | grep -E "ragy (sync|push)" || echo "  (none)"',
       'echo "Last backup:"; tail -n 5 "$HOME/.ragy/backup.log" 2>/dev/null || echo "  (no log yet)"',
     ].join('\n'),
     opts

@@ -7,5 +7,7 @@ export * from './env-vault.js';
 export * from './gemini-sync.js';
 export * from './auth-vault.js';
 export * from './vm-provisioner.js';
+export * from './vm-packages.js';
 export * from './doctor.js';
 export * from './daemon.js';
+export * from './unison-sync.js';

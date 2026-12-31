@@ -1,9 +1,23 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { execCmd } from '../exec.js';
-import { syncGitProject } from '../git-sync.js';
+
+const mockSyncFolderWithUnison = vi.fn();
+const mockResticBackup = vi.fn();
+const mockResticRestore = vi.fn();
+
+vi.mock('../unison-sync.js', () => ({
+  syncFolderWithUnison: (...args: unknown[]) => mockSyncFolderWithUnison(...args),
+}));
+
+vi.mock('../restic.js', () => ({
+  resticBackup: (...args: unknown[]) => mockResticBackup(...args),
+  resticRestore: (...args: unknown[]) => mockResticRestore(...args),
+}));
+
+const { syncFolderProject, syncGitProject } = await import('../git-sync.js');
 
 describe('syncGitProject auto-clone', () => {
   it('clones from originUrl when target directory does not exist', async () => {
@@ -202,5 +216,100 @@ describe('syncGitProject auto-clone', () => {
     } finally {
       await fs.rm(tmpBase, { recursive: true, force: true });
     }
+  });
+});
+
+describe('syncFolderProject role separation (Unison vs Restic)', () => {
+  const folderProject = {
+    id: 'prj_folder',
+    name: 'assets-folder',
+    type: 'folder' as const,
+    localPath: '/home/client/Projects/assets-folder',
+    vmPath: '/home/ubuntu/Projects/assets-folder',
+    bucketId: 'r2_1',
+    syncStatus: 'uninitialized' as const,
+    envFiles: ['.env'],
+  };
+
+  const dummyBucket = {
+    id: 'r2_1',
+    createdAt: '2026-12-06T00:00:00Z',
+    label: 'primary',
+    accountId: 'acc',
+    endpoint: 'https://acc.r2.cloudflarestorage.com',
+    bucketName: 'ragy-primary',
+    accessKeyId: 'key',
+    secretAccessKey: 'secret',
+    quotaLimitGB: 10,
+    priority: 0,
+    isPrimary: true,
+    softThresholdPct: 80,
+    retentionPolicy: { keepLast: 5, keepDaily: 7, keepWeekly: 4 },
+    usedBytes: 0,
+  };
+
+  beforeEach(() => {
+    mockSyncFolderWithUnison.mockReset();
+    mockResticBackup.mockReset();
+    mockResticRestore.mockReset();
+  });
+
+  it('uses Unison on client without requiring an R2 bucket for sync, push, and pull', async () => {
+    mockSyncFolderWithUnison.mockResolvedValue(undefined);
+
+    for (const direction of ['sync', 'push', 'pull'] as const) {
+      await syncFolderProject({
+        project: folderProject,
+        role: 'client',
+        vmSlug: 'ragy-vm',
+        freestyleApiKey: 'fs_key',
+        direction,
+        dryRun: true,
+      });
+    }
+
+    expect(mockSyncFolderWithUnison).toHaveBeenCalledTimes(3);
+    expect(mockSyncFolderWithUnison).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ project: folderProject, vmSlug: 'ragy-vm', direction: 'sync', dryRun: true })
+    );
+    expect(mockSyncFolderWithUnison).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ direction: 'push' })
+    );
+    expect(mockSyncFolderWithUnison).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({ direction: 'pull' })
+    );
+    expect(mockResticBackup).not.toHaveBeenCalled();
+    expect(mockResticRestore).not.toHaveBeenCalled();
+  });
+
+  it('uses Restic on VM for one-way storage backup (push/sync) and snapshot restore (pull)', async () => {
+    mockResticBackup.mockResolvedValue(undefined);
+    mockResticRestore.mockResolvedValue(undefined);
+
+    await syncFolderProject({
+      project: folderProject,
+      role: 'vm',
+      bucket: dummyBucket,
+      resticPassword: 'pw',
+      direction: 'push',
+      dryRun: true,
+    });
+    expect(mockResticBackup).toHaveBeenCalledTimes(1);
+    expect(mockSyncFolderWithUnison).not.toHaveBeenCalled();
+
+    const logs: string[] = [];
+    await syncFolderProject({
+      project: folderProject,
+      role: 'vm',
+      bucket: dummyBucket,
+      resticPassword: 'pw',
+      direction: 'pull',
+      dryRun: true,
+      onLine: (_s, l) => logs.push(l),
+    });
+    expect(logs[0]).toContain('[dry-run] Would restore folder');
   });
 });

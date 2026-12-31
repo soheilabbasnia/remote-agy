@@ -103,19 +103,6 @@ export function OverviewView({
 
           <button
             type="button"
-            onClick={() => onDispatchJob('sync_all')}
-            className="px-3.5 py-2 text-sm font-medium rounded border transition-colors"
-            style={{
-              backgroundColor: 'var(--btn-sec-bg)',
-              color: 'var(--btn-sec-text)',
-              borderColor: 'var(--btn-sec-border)',
-            }}
-          >
-            Server → Client
-          </button>
-
-          <button
-            type="button"
             onClick={() => {
               const client = devices.find((d) => d.role === 'client' && d.status !== 'offline');
               onDispatchJob('push', undefined, undefined, client?.id);
@@ -154,6 +141,19 @@ export function OverviewView({
             }}
           >
             Start / Provision VM
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onDispatchJob('restart_agy', primaryVmSlug, primaryVmSlug ? { slug: primaryVmSlug } : undefined)}
+            className="px-3.5 py-2 text-sm font-medium rounded border transition-colors"
+            style={{
+              backgroundColor: 'var(--btn-sec-bg)',
+              color: 'var(--btn-sec-text)',
+              borderColor: 'var(--btn-sec-border)',
+            }}
+          >
+            Restart agy
           </button>
         </div>
         <button
@@ -418,6 +418,7 @@ export function OverviewView({
                     borderColor: 'var(--btn-sec-border)',
                     color: 'var(--btn-sec-text)',
                   }}
+                  title="Restore snapshot onto Server VM"
                 >
                   Restore
                 </button>

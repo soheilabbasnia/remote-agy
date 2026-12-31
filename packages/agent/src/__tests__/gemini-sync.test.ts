@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { GEMINI_SPECIFIC_EXCLUDES, RagyError } from '@remote-agy/core';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { execCmd } from '../exec.js';
 
@@ -12,7 +13,17 @@ vi.mock('../restic.js', () => ({
   resticRestore: (...args: unknown[]) => mockResticRestore(...args),
 }));
 
-const { pushGeminiState, pullGeminiState } = await import('../gemini-sync.js');
+const {
+  buildGeminiRsyncArgs,
+  ensureRsyncSshWrapper,
+  mergeBrainDirs,
+  mergeConversationFiles,
+  pushGeminiState,
+  pullGeminiState,
+  stopAntigravityLanguageServer,
+  syncAndPurgeGeminiTombstones,
+  syncGeminiWithVm,
+} = await import('../gemini-sync.js');
 
 const dummyBucket = {
   id: 'b1',
@@ -669,5 +680,594 @@ print("PROTO_EXISTS:", os.path.isfile(sys.argv[2]))
     expect(out).toContain(`WS: ["file://${normalizedHome}/Projects/chrono"]`);
     expect(out).toContain('F20_STRIPPED: True');
     expect(out).toContain('PROTO_EXISTS: True');
+  });
+
+  it('merges staged lessons-learned.md sections and bullets into existing local lessons-learned.md', async () => {
+    const geminiDir = path.join(tmpHome, '.gemini');
+    await fs.mkdir(geminiDir, { recursive: true });
+    await fs.writeFile(
+      path.join(geminiDir, 'lessons-learned.md'),
+      '# Lessons\n\n## Section A\n- local bullet 1\n\n## Local Only\n- keep me\n',
+      'utf-8'
+    );
+
+    mockResticRestore.mockImplementation(async ({ targetDir }: { targetDir: string }) => {
+      await fs.mkdir(targetDir, { recursive: true });
+      await fs.writeFile(
+        path.join(targetDir, 'lessons-learned.md'),
+        '# Lessons\n\n## Section A\n- local bullet 1\n- server bullet 2\n\n## Server Only\n- new server lesson\n',
+        'utf-8'
+      );
+    });
+
+    await pullGeminiState({
+      bucket: dummyBucket,
+      resticPassword: 'pw',
+    });
+
+    const merged = await fs.readFile(path.join(geminiDir, 'lessons-learned.md'), 'utf-8');
+    expect(merged).toContain('## Section A');
+    expect(merged).toContain('- local bullet 1');
+    expect(merged).toContain('- server bullet 2');
+    expect(merged).toContain('## Local Only');
+    expect(merged).toContain('- keep me');
+    expect(merged).toContain('## Server Only');
+    expect(merged).toContain('- new server lesson');
+  });
+
+  it('tracks deleted chats via tombstones so pullGeminiState and restarts do not resurrect them', async () => {
+    const cliDir = path.join(tmpHome, '.gemini', 'antigravity-cli');
+    const convDir = path.join(cliDir, 'conversations');
+    const brainKeep = path.join(cliDir, 'brain', 'chat-keep');
+    const brainDel = path.join(cliDir, 'brain', 'chat-delete');
+    await fs.mkdir(convDir, { recursive: true });
+    await fs.mkdir(brainKeep, { recursive: true });
+    await fs.mkdir(brainDel, { recursive: true });
+
+    const cliDb = path.join(cliDir, 'conversation_summaries.db');
+    await runPy(
+      `
+import sqlite3, sys
+db_path = sys.argv[1]
+conn = sqlite3.connect(db_path)
+conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, last_modified_time TEXT)")
+conn.execute("INSERT INTO conversation_summaries VALUES ('chat-keep', 'Keep Me', 'p1', '[]', 2, '2026-12-07 10:00:00')")
+conn.execute("INSERT INTO conversation_summaries VALUES ('chat-delete', 'Delete Me', 'p1', '[]', 2, '2026-12-07 10:00:00')")
+conn.commit()
+conn.close()
+`,
+      cliDb
+    );
+    await fs.writeFile(path.join(convDir, 'chat-keep.db'), 'keep-db');
+    await fs.writeFile(path.join(convDir, 'chat-delete.db'), 'del-db');
+
+    // 1. Initial push records both chats in known-ids manifest
+    mockResticBackup.mockResolvedValue(undefined);
+    await pushGeminiState({ bucket: dummyBucket, resticPassword: 'pw' });
+
+    // 2. User deletes 'chat-delete' from summary DB (leaving orphan .db file as agy sometimes does)
+    await runPy(
+      `
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("DELETE FROM conversation_summaries WHERE conversation_id = 'chat-delete'")
+conn.commit()
+conn.close()
+`,
+      cliDb
+    );
+
+    // 3. On restart/syncAndPurgeGeminiTombstones, orphan .db + brain are purged and tombstoned
+    await syncAndPurgeGeminiTombstones();
+    await expect(fs.access(path.join(convDir, 'chat-delete.db'))).rejects.toThrow();
+    await expect(fs.access(brainDel)).rejects.toThrow();
+
+    // 4. Subsequent pullGeminiState from an older R2 snapshot that still has 'chat-delete' must NOT resurrect it
+    mockResticRestore.mockImplementation(async ({ targetDir }: { targetDir: string }) => {
+      const stCli = path.join(targetDir, 'antigravity-cli');
+      await fs.mkdir(path.join(stCli, 'conversations'), { recursive: true });
+      await fs.mkdir(path.join(stCli, 'brain', 'chat-delete'), { recursive: true });
+      await fs.writeFile(path.join(stCli, 'conversations', 'chat-delete.db'), 'old-server-del-db');
+      await runPy(
+        `
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, last_modified_time TEXT)")
+conn.execute("INSERT INTO conversation_summaries VALUES ('chat-delete', 'Delete Me', 'p1', '[]', 2, '2026-12-07 10:00:00')")
+conn.commit()
+conn.close()
+`,
+        path.join(stCli, 'conversation_summaries.db')
+      );
+    });
+
+    await pullGeminiState({ bucket: dummyBucket, resticPassword: 'pw' });
+
+    await expect(fs.access(path.join(convDir, 'chat-delete.db'))).rejects.toThrow();
+    await expect(fs.access(path.join(convDir, 'chat-keep.db'))).resolves.toBeUndefined();
+    const remainingIds = await runPy(
+      `
+import sqlite3, json, sys
+conn = sqlite3.connect(sys.argv[1])
+print(json.dumps([r[0] for r in conn.execute("SELECT conversation_id FROM conversation_summaries").fetchall()]))
+conn.close()
+`,
+      cliDb
+    );
+    expect(JSON.parse(remainingIds)).toEqual(['chat-keep']);
+  }, 15_000);
+
+  it('stopAntigravityLanguageServer throws ERR_LOCK_CONTENTION if language_server refuses to exit within 3s', async () => {
+    // 1. Not running -> returns false
+    const notRunning = await stopAntigravityLanguageServer(undefined, {
+      forceRunInTest: true,
+      sleep: async () => {},
+      execCmd: async () => ({ exitCode: 1, stdout: '', stderr: '' }),
+    });
+    expect(notRunning).toBe(false);
+
+    // 2. Exits cleanly after SIGTERM -> returns true
+    let pgrepCount = 0;
+    let pkillCalled = false;
+    const exitedCleanly = await stopAntigravityLanguageServer(undefined, {
+      forceRunInTest: true,
+      sleep: async () => {},
+      execCmd: async (cmd) => {
+        if (cmd === 'pgrep') {
+          pgrepCount += 1;
+          return pgrepCount === 1
+            ? { exitCode: 0, stdout: '12345\n', stderr: '' }
+            : { exitCode: 1, stdout: '', stderr: '' };
+        }
+        if (cmd === 'pkill') {
+          pkillCalled = true;
+          return { exitCode: 0, stdout: '', stderr: '' };
+        }
+        return { exitCode: 0, stdout: '', stderr: '' };
+      },
+    });
+    expect(pkillCalled).toBe(true);
+    expect(exitedCleanly).toBe(true);
+
+    // 3. Stays running past 3s -> throws ERR_LOCK_CONTENTION
+    await expect(
+      stopAntigravityLanguageServer(undefined, {
+        forceRunInTest: true,
+        sleep: async () => {},
+        execCmd: async (cmd) => {
+          if (cmd === 'pgrep') return { exitCode: 0, stdout: '99999\n', stderr: '' };
+          return { exitCode: 0, stdout: '', stderr: '' };
+        },
+      })
+    ).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof RagyError &&
+        err.code === 'ERR_LOCK_CONTENTION' &&
+        err.message.includes('ابتدا Antigravity IDE را ببندید و دوباره تلاش کنید')
+      );
+    });
+  });
+
+  it('mergeConversationFiles and mergeBrainDirs ignore mtime and only overwrite when cid is in newerIds', async () => {
+    const srcConv = path.join(tmpHome, 'src-conv');
+    const destConv = path.join(tmpHome, 'dest-conv');
+    const srcBrain = path.join(tmpHome, 'src-brain');
+    const destBrain = path.join(tmpHome, 'dest-brain');
+    await fs.mkdir(srcConv, { recursive: true });
+    await fs.mkdir(destConv, { recursive: true });
+    await fs.mkdir(path.join(srcBrain, 'chat-stale'), { recursive: true });
+    await fs.mkdir(path.join(destBrain, 'chat-stale'), { recursive: true });
+    await fs.mkdir(path.join(srcBrain, 'chat-newer'), { recursive: true });
+    await fs.mkdir(path.join(destBrain, 'chat-newer'), { recursive: true });
+
+    // chat-stale: src has MUCH NEWER mtime and larger size, but is NOT in newerIds -> must NOT overwrite dest
+    await fs.writeFile(path.join(destConv, 'chat-stale.db'), 'dest-keep-me');
+    await fs.writeFile(path.join(srcConv, 'chat-stale.db'), 'src-newer-mtime-but-older-db-and-larger-size');
+    await fs.writeFile(path.join(destBrain, 'chat-stale', 'task.md'), 'dest-brain-keep');
+    await fs.writeFile(path.join(srcBrain, 'chat-stale', 'task.md'), 'src-brain-newer-mtime-overwrite-attempt');
+
+    // chat-newer: src has OLDER mtime, but IS in newerIds -> MUST overwrite dest
+    await fs.writeFile(path.join(destConv, 'chat-newer.db'), 'dest-older-db');
+    await fs.writeFile(path.join(srcConv, 'chat-newer.db'), 'src-newer-db');
+    await fs.writeFile(path.join(destBrain, 'chat-newer', 'task.md'), 'dest-brain-old');
+    await fs.writeFile(path.join(srcBrain, 'chat-newer', 'task.md'), 'src-brain-new');
+
+    // chat-missing: does not exist in dest -> MUST be copied even without newerIds
+    await fs.writeFile(path.join(srcConv, 'chat-missing.db'), 'brand-new-chat');
+
+    const past = new Date(Date.now() - 120_000);
+    const future = new Date(Date.now() + 120_000);
+    await fs.utimes(path.join(srcConv, 'chat-stale.db'), future, future);
+    await fs.utimes(path.join(destConv, 'chat-stale.db'), past, past);
+    await fs.utimes(path.join(srcBrain, 'chat-stale', 'task.md'), future, future);
+    await fs.utimes(path.join(destBrain, 'chat-stale', 'task.md'), past, past);
+    await fs.utimes(path.join(srcConv, 'chat-newer.db'), past, past);
+    await fs.utimes(path.join(destConv, 'chat-newer.db'), future, future);
+    await fs.utimes(path.join(srcBrain, 'chat-newer', 'task.md'), past, past);
+    await fs.utimes(path.join(destBrain, 'chat-newer', 'task.md'), future, future);
+
+    const newerIds = new Set(['chat-newer']);
+    const copied = await mergeConversationFiles(srcConv, destConv, new Set(), newerIds, new Set());
+    await mergeBrainDirs(srcBrain, destBrain, new Set(), newerIds, new Set());
+
+    expect(copied).toBe(2);
+    expect(await fs.readFile(path.join(destConv, 'chat-stale.db'), 'utf8')).toBe('dest-keep-me');
+    expect(await fs.readFile(path.join(destConv, 'chat-newer.db'), 'utf8')).toBe('src-newer-db');
+    expect(await fs.readFile(path.join(destConv, 'chat-missing.db'), 'utf8')).toBe('brand-new-chat');
+    expect(await fs.readFile(path.join(destBrain, 'chat-stale', 'task.md'), 'utf8')).toBe('dest-brain-keep');
+    expect(await fs.readFile(path.join(destBrain, 'chat-newer', 'task.md'), 'utf8')).toBe('src-brain-new');
+  });
+
+  it('builds rsync arguments with GEMINI_SPECIFIC_EXCLUDES, creates 0700 rsync-ssh.sh, and drives syncGeminiWithVm', async () => {
+    const wrapperPath = await ensureRsyncSshWrapper(path.join(tmpHome, '.ragy'));
+    const stat = await fs.stat(wrapperPath);
+    expect(stat.mode & 0o777).toBe(0o700);
+    const script = await fs.readFile(wrapperPath, 'utf8');
+    expect(script).toContain('vm exec -i');
+    expect(script).toContain('stty raw -echo');
+
+    const args = buildGeminiRsyncArgs({
+      source: 'ragy-vm:.gemini/',
+      destination: `${tmpHome}/.ragy/gemini-stage/`,
+      sshCmdPath: wrapperPath,
+    });
+    expect(args.slice(0, 6)).toEqual(['-az', '--delete', '--partial', '--timeout=60', '-e', wrapperPath]);
+    expect(args.slice(-2)).toEqual(['ragy-vm:.gemini/', `${tmpHome}/.ragy/gemini-stage/`]);
+    for (const pat of GEMINI_SPECIFIC_EXCLUDES) {
+      const idx = args.indexOf(pat);
+      expect(idx).toBeGreaterThan(5);
+      expect(args[idx - 1]).toBe('--exclude');
+    }
+
+    const pushArgs = buildGeminiRsyncArgs({
+      source: `${tmpHome}/.gemini/`,
+      destination: 'ragy-vm:.ragy/gemini-stage/',
+      sshCmdPath: wrapperPath,
+      direction: 'push',
+    });
+    expect(pushArgs).toContain('antigravity-cli/conversations');
+    expect(pushArgs).toContain('antigravity-cli/brain');
+    expect(pushArgs).not.toContain('antigravity/conversations');
+    expect(pushArgs).not.toContain('antigravity/brain');
+
+    const pullArgs = buildGeminiRsyncArgs({
+      source: 'ragy-vm:.gemini/',
+      destination: `${tmpHome}/.ragy/gemini-stage/`,
+      sshCmdPath: wrapperPath,
+      direction: 'pull',
+    });
+    expect(pullArgs).toContain('antigravity/conversations');
+    expect(pullArgs).toContain('antigravity/brain');
+    expect(pullArgs).not.toContain('antigravity-cli/conversations');
+    expect(pullArgs).not.toContain('antigravity-cli/brain');
+
+    const calls: Array<{ cmd: string; args: readonly string[] }> = [];
+    await syncGeminiWithVm(
+      {
+        vmSlug: 'ragy-vm',
+        direction: 'sync',
+        freestyleApiKey: 'fs_key_abc',
+        preserveWorkspaces: ['remote-agy'],
+        pathMappings: [{ from: '/home/ubuntu/Projects/app', to: '/home/soheil/Projects/app' }],
+      },
+      {
+        resolveFreestyleBinary: async () => '/usr/local/bin/freestyle',
+        buildExpandedPath: async () => '/usr/local/bin:/usr/bin',
+        ensureWrapper: async () => wrapperPath,
+        execCmd: async (cmd, cmdArgs) => {
+          calls.push({ cmd, args: cmdArgs });
+          return { exitCode: 0, stdout: '', stderr: '' };
+        },
+      }
+    );
+
+    const rsyncCalls = calls.filter((c) => c.cmd === 'rsync');
+    expect(rsyncCalls).toHaveLength(2);
+    expect(rsyncCalls[0]?.args.slice(-2)).toEqual(['ragy-vm:.gemini/', path.join(tmpHome, '.ragy', 'gemini-stage') + '/']);
+    expect(rsyncCalls[0]?.args).toContain('antigravity/conversations');
+    expect(rsyncCalls[0]?.args).toContain('antigravity/brain');
+    expect(rsyncCalls[1]?.args.slice(-2)).toEqual([path.join(tmpHome, '.gemini') + '/', 'ragy-vm:.ragy/gemini-stage/']);
+    expect(rsyncCalls[1]?.args).toContain('antigravity-cli/conversations');
+    expect(rsyncCalls[1]?.args).toContain('antigravity-cli/brain');
+    expect(calls.some((c) => c.cmd === '/usr/local/bin/freestyle' && c.args.join(' ').includes('gemini-bridge'))).toBe(
+      true
+    );
+    expect(calls.some((c) => c.cmd === '/usr/local/bin/freestyle' && c.args.join(' ').includes('gemini-merge-stage'))).toBe(
+      true
+    );
+  });
+
+  it('extracts missing title from raw_summary field 1 during mergeSummaryDbs', async () => {
+    const { bridgeIdeAndCli } = await import('../gemini-sync.js');
+    const ideDir = path.join(tmpHome, '.gemini', 'antigravity');
+    const cliDir = path.join(tmpHome, '.gemini', 'antigravity-cli');
+    await fs.mkdir(path.join(ideDir, 'conversations'), { recursive: true });
+    await fs.mkdir(path.join(cliDir, 'conversations'), { recursive: true });
+
+    const ideDb = path.join(ideDir, 'conversation_summaries.db');
+    const cliDb = path.join(cliDir, 'conversation_summaries.db');
+
+    await execCmd('python3', [
+      '-c',
+      `
+import sqlite3
+c1 = sqlite3.connect(${JSON.stringify(ideDb)})
+c1.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, source TEXT, last_modified_time TEXT, raw_summary BLOB)")
+c1.commit()
+c1.close()
+
+def encode_raw(title_str):
+    tb = title_str.encode('utf-8')
+    # field 1 (tag 0x0a) + length + title + field 20 (tag 0xa0 0x01) + varint 17
+    return bytes([0x0a, len(tb)]) + tb + bytes([0xa0, 0x01, 17])
+
+c2 = sqlite3.connect(${JSON.stringify(cliDb)})
+c2.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, source TEXT, last_modified_time TEXT, raw_summary BLOB)")
+c2.execute("INSERT INTO conversation_summaries VALUES ('cli-null-title', NULL, 'proj', 'file:///home/user/proj', 3, 'CORTEX_TRAJECTORY_SOURCE_CLI', '2026-06-01T10:00:00Z', ?)", (encode_raw('CLI Chat Title One'),))
+c2.execute("INSERT INTO conversation_summaries VALUES ('cli-blank-title', '   ', 'proj', 'file:///home/user/proj', 2, 'CORTEX_TRAJECTORY_SOURCE_CLI', '2026-06-01T09:00:00Z', ?)", (encode_raw('  CLI Chat Title Two  '),))
+c2.commit()
+c2.close()
+`,
+    ]);
+
+    await bridgeIdeAndCli();
+
+    const checkRes = await execCmd('python3', [
+      '-c',
+      `
+import json, sqlite3
+c = sqlite3.connect(${JSON.stringify(ideDb)})
+rows = dict(c.execute("SELECT conversation_id, title FROM conversation_summaries").fetchall())
+print(json.dumps(rows))
+`,
+    ]);
+    const rows = JSON.parse(checkRes.stdout.trim()) as Record<string, string>;
+    expect(rows['cli-null-title']).toBe('CLI Chat Title One');
+    expect(rows['cli-blank-title']).toBe('CLI Chat Title Two');
+  });
+
+  it('patches per-conversation trajectory_meta.source and trajectory_metadata_blob and clears CLI source in both IDE and CLI stores', async () => {
+    const { applyStagedGeminiState } = await import('../gemini-sync.js');
+    const stageDir = path.join(tmpHome, '.ragy', 'gemini-stage');
+    const stageCliDir = path.join(stageDir, 'antigravity-cli');
+    await fs.mkdir(path.join(stageCliDir, 'conversations'), { recursive: true });
+
+    const convId = 'conv-server-cli-1';
+    const stageCliDb = path.join(stageCliDir, 'conversation_summaries.db');
+    const stageConvDb = path.join(stageCliDir, 'conversations', `${convId}.db`);
+
+    await execCmd('python3', [
+      '-c',
+      `
+import sqlite3, sys
+
+sum_db, conv_db, cid = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def _varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7f; n >>= 7
+        if n: out.append(b | 0x80)
+        else: out.append(b); break
+    return bytes(out)
+
+def _str_f(fn, s):
+    b = s.encode('utf-8')
+    return _varint((fn << 3) | 2) + _varint(len(b)) + b
+
+def _msg_f(fn, b):
+    return _varint((fn << 3) | 2) + _varint(len(b)) + b
+
+ws_uri = 'file:///home/ubuntu/Projects/demo-app'
+ws_msg = _str_f(1, ws_uri) + _str_f(2, ws_uri)
+tmb = _msg_f(1, ws_msg) + _str_f(7, ws_uri)
+raw_summary = _str_f(1, 'Ubuntu Server Chat') + _msg_f(9, ws_msg) + _msg_f(17, tmb) + _varint((20 << 3) | 0) + _varint(17)
+
+c1 = sqlite3.connect(sum_db)
+c1.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, source TEXT, last_modified_time TEXT, raw_summary BLOB)")
+c1.execute("INSERT INTO conversation_summaries VALUES (?, 'Ubuntu Server Chat', 'p1', ?, 12, 'CORTEX_TRAJECTORY_SOURCE_CLI', '2026-12-14T10:00:00Z', ?)", (cid, f'["{ws_uri}"]', raw_summary))
+c1.commit()
+c1.close()
+
+c2 = sqlite3.connect(conv_db)
+c2.execute("CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT, trajectory_type INT, source INT, PRIMARY KEY (trajectory_id))")
+c2.execute("INSERT INTO trajectory_meta VALUES ('traj-1', ?, 4, 17)", (cid,))
+c2.execute("CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB)")
+c2.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", (tmb,))
+c2.commit()
+c2.close()
+`,
+      stageCliDb,
+      stageConvDb,
+      convId,
+    ]);
+
+    const localProjectDir = `${tmpHome}/Projects/demo-app`;
+    const logs: string[] = [];
+    await applyStagedGeminiState({
+      stageDir,
+      pathMappings: [{ from: '/home/ubuntu/Projects/demo-app', to: localProjectDir }],
+      onLine: (_stream, line) => logs.push(line),
+    });
+
+    const verifyRes = await execCmd('python3', [
+      '-c',
+      `
+import json, os, sqlite3, sys
+gemini_dir, cid, local_proj = sys.argv[1], sys.argv[2], sys.argv[3]
+out = {}
+for sub, pfile in [('antigravity', 'agyhub_summaries_proto.pb'), ('antigravity-cli', 'jetbox_summaries_proto.pb')]:
+    sdb = os.path.join(gemini_dir, sub, 'conversation_summaries.db')
+    cdb = os.path.join(gemini_dir, sub, 'conversations', f'{cid}.db')
+    pbp = os.path.join(gemini_dir, sub, pfile)
+    c1 = sqlite3.connect(sdb)
+    row = c1.execute("SELECT source, workspace_uris, raw_summary FROM conversation_summaries WHERE conversation_id=?", (cid,)).fetchone()
+    c1.close()
+    c2 = sqlite3.connect(cdb)
+    tm_src = c2.execute("SELECT source FROM trajectory_meta").fetchone()[0]
+    tmb = bytes(c2.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main'").fetchone()[0])
+    c2.close()
+    pb = open(pbp, 'rb').read()
+    local_b = local_proj.encode('utf-8')
+    out[sub] = {
+        'dbSource': row[0],
+        'dbWs': row[1],
+        'rawHasUbuntu': b'ubuntu' in bytes(row[2]),
+        'rawHasLocal': local_b in bytes(row[2]),
+        'tmSource': tm_src,
+        'tmbHasUbuntu': b'ubuntu' in tmb,
+        'tmbHasLocal': local_b in tmb,
+        'pbHasUbuntu': b'ubuntu' in pb,
+        'pbHasLocal': local_b in pb,
+    }
+print(json.dumps(out))
+`,
+      path.join(tmpHome, '.gemini'),
+      convId,
+      localProjectDir,
+    ]);
+
+    const parsed = JSON.parse(verifyRes.stdout.trim()) as Record<string, Record<string, unknown>>;
+    for (const sub of ['antigravity', 'antigravity-cli']) {
+      const entry = parsed[sub];
+      expect(entry).toBeDefined();
+      expect(entry?.dbSource).toBe('');
+      expect(entry?.dbWs).toBe(`["file://${localProjectDir}"]`);
+      expect(entry?.rawHasUbuntu).toBe(false);
+      expect(entry?.rawHasLocal).toBe(true);
+      expect(entry?.tmSource).toBe(1);
+      expect(entry?.tmbHasUbuntu).toBe(false);
+      expect(entry?.tmbHasLocal).toBe(true);
+      expect(entry?.pbHasUbuntu).toBe(false);
+      expect(entry?.pbHasLocal).toBe(true);
+    }
+    expect(logs.some((l) => l.includes('[gemini] Merge diagnostics:') && l.includes('cliSrc=0, ubuntuWs=0'))).toBe(true);
+  });
+
+  it('remaps case-insensitive /home/ubuntu/projects vs Projects with trailing slash and preserves valid fn=17.1 protobuf lengths & ceil mtime in .pb', async () => {
+    const { applyStagedGeminiState } = await import('../gemini-sync.js');
+    const stageDir = path.join(tmpHome, '.ragy', 'gemini-stage');
+    const stageIdeDir = path.join(stageDir, 'antigravity');
+    const stageConvDir = path.join(stageIdeDir, 'conversations');
+    await fs.mkdir(stageConvDir, { recursive: true });
+
+    const convId = 'case-map-chat-1';
+    const stageDb = path.join(stageIdeDir, 'conversation_summaries.db');
+    const stageConvDb = path.join(stageConvDir, `${convId}.db`);
+    const localProjectDir = '/mnt/dream_drive/Work/AtreMashhad';
+
+    await execCmd('python3', [
+      '-c',
+      `
+import sqlite3, sys
+sdb, cdb, cid = sys.argv[1], sys.argv[2], sys.argv[3]
+def varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F; n >>= 7
+        if n: out.append(b | 0x80)
+        else: out.append(b); break
+    return bytes(out)
+def ld(fn, data):
+    return varint((fn << 3) | 2) + varint(len(data)) + data
+
+vm_uri = b'file:///home/ubuntu/projects/AtreMashhad'
+vm_uri_slash = b'file:///home/ubuntu/projects/AtreMashhad/'
+# Build realistic fn=17 -> fn=1 submessage (starts with 0x0a, not file://) + fn=17 -> fn=7
+f17_1 = ld(1, vm_uri) + ld(2, vm_uri) + ld(3, b'')
+f17 = ld(1, f17_1) + ld(7, vm_uri_slash)
+raw = ld(1, b'Case Mapping Chat') + ld(17, f17)
+
+c1 = sqlite3.connect(sdb)
+c1.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, step_count INT, source TEXT, last_modified_time TEXT, raw_summary BLOB)")
+c1.execute("INSERT INTO conversation_summaries VALUES (?, ?, 'proj', ?, 5, '', '2026-06-01T10:00:00Z', ?)", (cid, 'Case Mapping Chat', '["file:///home/ubuntu/projects/AtreMashhad/"]', raw))
+c1.commit()
+c1.close()
+
+c2 = sqlite3.connect(cdb)
+c2.execute("CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT, trajectory_type INT, source INT, PRIMARY KEY (trajectory_id))")
+c2.execute("INSERT INTO trajectory_meta VALUES ('t-1', ?, 4, 1)", (cid,))
+c2.commit()
+c2.close()
+`,
+      stageDb,
+      stageConvDb,
+      convId,
+    ]);
+
+    await applyStagedGeminiState({
+      stageDir,
+      pathMappings: [{ from: '/home/ubuntu/Projects/AtreMashhad/', to: `${localProjectDir}/` }],
+    });
+
+    const checkRes = await execCmd('python3', [
+      '-c',
+      `
+import json, math, os, sqlite3, sys
+gemini_dir, cid, local_proj = sys.argv[1], sys.argv[2], sys.argv[3]
+sdb = os.path.join(gemini_dir, 'antigravity', 'conversation_summaries.db')
+cdb = os.path.join(gemini_dir, 'antigravity', 'conversations', f'{cid}.db')
+pbp = os.path.join(gemini_dir, 'antigravity', 'agyhub_summaries_proto.pb')
+c = sqlite3.connect(sdb)
+ws, raw = c.execute("SELECT workspace_uris, raw_summary FROM conversation_summaries WHERE conversation_id=?", (cid,)).fetchone()
+c.close()
+
+def rv(b, i):
+    r=0; s=0
+    while True:
+        x=b[i]; i+=1; r|=(x&0x7f)<<s
+        if not (x&0x80): return r, i
+        s+=7
+def parse_msg(b):
+    i=0; fields=[]
+    while i < len(b):
+        tag, i = rv(b, i); fn, wt = tag>>3, tag&7
+        if wt == 0:
+            v, i = rv(b, i); fields.append((fn, v))
+        elif wt == 2:
+            ln, i = rv(b, i); fields.append((fn, b[i:i+ln])); i += ln
+        else:
+            raise ValueError(f'unexpected wt {wt}')
+    assert i == len(b)
+    return fields
+
+top = dict(parse_msg(bytes(raw)))
+f17 = dict(parse_msg(top[17]))
+f17_1 = dict(parse_msg(f17[1]))
+
+pb = open(pbp, 'rb').read()
+pb_top = parse_msg(pb)
+pb_ts = None
+for fn, val in pb_top:
+    if fn == 2:
+        f2 = dict(parse_msg(val))
+        if f2[1].decode() == cid:
+            pb_ts = f2[2]
+
+disk_mtime = os.stat(cdb).st_mtime
+print(json.dumps({
+    'ws': ws,
+    'f17_1_uri': f17_1[1].decode(),
+    'f17_7_uri': f17[7].decode(),
+    'pb_ts': pb_ts,
+    'ceil_mtime': math.ceil(disk_mtime),
+}))
+`,
+      path.join(tmpHome, '.gemini'),
+      convId,
+      localProjectDir,
+    ]);
+
+    const res = JSON.parse(checkRes.stdout.trim()) as {
+      ws: string;
+      f17_1_uri: string;
+      f17_7_uri: string;
+      pb_ts: number;
+      ceil_mtime: number;
+    };
+    expect(res.ws).toBe(`["file://${localProjectDir}/"]`);
+    expect(res.f17_1_uri).toBe(`file://${localProjectDir}`);
+    expect(res.f17_7_uri).toBe(`file://${localProjectDir}/`);
+    expect(res.pb_ts).toBeGreaterThanOrEqual(res.ceil_mtime);
   });
 });

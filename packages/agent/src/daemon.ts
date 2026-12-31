@@ -33,11 +33,14 @@ import {
 } from './config.js';
 import { discoverEnvFiles, sealEnvFile, syncProjectEnvFiles, unsealEnvBlob, writeRestoredEnvFile } from './env-vault.js';
 import { commandExists, execCmd } from './exec.js';
-import { pullGeminiState, pushGeminiState } from './gemini-sync.js';
+import { pullGeminiState, pushGeminiState, syncGeminiWithVm } from './gemini-sync.js';
 import { syncFolderProject, syncGitProject } from './git-sync.js';
+import { buildExpandedPath, resolveFreestyleBinary } from './prereqs.js';
 import { resolveBucket } from './r2-router.js';
 import { resticBucketRawStats, resticForgetPrune, resticListSnapshots } from './restic.js';
 import { connectR2Account } from './setup.js';
+import { createTelSubdir, listTelSubdirs, saveTelegramItemToDisk } from './telegram-receiver.js';
+import { pullVmPackages, pushVmPackages } from './vm-packages.js';
 import { provisionFreestyleVm, resolvePrimaryVmSlug } from './vm-provisioner.js';
 
 export interface DaemonOptions {
@@ -225,6 +228,76 @@ export class RagyDaemon {
           return;
         }
 
+        if (msg.type === 'telegram:deliver') {
+          try {
+            const { savedPath } = await saveTelegramItemToDisk(msg.item, {
+              workerUrl: identity.workerUrl,
+              deviceToken: identity.deviceToken,
+            });
+            this.log(`Saved Telegram item ${msg.item.id} -> ${savedPath}`);
+            this.sendWs({
+              type: 'telegram:deliver_result',
+              itemId: msg.item.id,
+              status: 'delivered',
+              savedPath,
+              deliveredAt: new Date().toISOString(),
+            });
+          } catch (err) {
+            const errMsg = formatErrorMessage(err).message;
+            this.log(`Failed to save Telegram item ${msg.item.id}: ${errMsg}`);
+            this.sendWs({
+              type: 'telegram:deliver_result',
+              itemId: msg.item.id,
+              status: 'failed',
+              error: errMsg,
+              deliveredAt: new Date().toISOString(),
+            });
+          }
+          return;
+        }
+
+        if (msg.type === 'telegram:list_dirs') {
+          try {
+            const dirs = await listTelSubdirs(msg.folderName, msg.subpath);
+            this.sendWs({
+              type: 'telegram:dirs_result',
+              requestId: msg.requestId,
+              subpath: msg.subpath,
+              dirs,
+            });
+          } catch (err) {
+            this.sendWs({
+              type: 'telegram:dirs_result',
+              requestId: msg.requestId,
+              subpath: msg.subpath,
+              dirs: [],
+              error: formatErrorMessage(err).message,
+            });
+          }
+          return;
+        }
+
+        if (msg.type === 'telegram:mkdir') {
+          try {
+            const createdSubpath = await createTelSubdir(msg.folderName, msg.subpath);
+            this.sendWs({
+              type: 'telegram:mkdir_result',
+              requestId: msg.requestId,
+              subpath: createdSubpath,
+              ok: true,
+            });
+          } catch (err) {
+            this.sendWs({
+              type: 'telegram:mkdir_result',
+              requestId: msg.requestId,
+              subpath: msg.subpath,
+              ok: false,
+              error: formatErrorMessage(err).message,
+            });
+          }
+          return;
+        }
+
         if (msg.type === 'job:start') {
           void this.runJob(msg);
         }
@@ -377,6 +450,7 @@ export class RagyDaemon {
     buckets: R2BucketCredentials[];
   }): Promise<void> {
     const controller = new AbortController();
+    const jobStartedAt = Date.now();
     this.activeJobs.set(msg.jobId, controller);
 
     const onLine = (stream: 'stdout' | 'stderr' | 'system', line: string) => {
@@ -423,14 +497,37 @@ export class RagyDaemon {
           }
         }
 
+        if (
+          identity?.role === 'client' &&
+          (msg.jobType === 'pull' || msg.jobType === 'env_pull' || msg.jobType === 'snapshot_restore')
+        ) {
+          throw new RagyError({
+            code: 'ERR_INVALID_INPUT',
+            message: `Job '${msg.jobType}' to client is disabled. Everything lives on the server and backup; client is push-only.`,
+            remediation: 'Use `push` to send changes from client to server, or run pull/restore on the server VM.',
+          });
+        }
+
         switch (msg.jobType) {
           case 'sync_all':
           case 'push':
           case 'pull': {
-            const direction = msg.jobType === 'sync_all' ? 'sync' : msg.jobType;
+            let direction: 'sync' | 'push' | 'pull' = msg.jobType === 'sync_all' ? 'sync' : msg.jobType;
+            if (identity?.role === 'client' && direction === 'sync') {
+              onLine('system', '[sync] Client is push-only; pushing client changes to server/backup.');
+              direction = 'push';
+            }
             const targetProjects = msg.targetId
               ? projects.filter((p) => p.id === msg.targetId)
               : projects;
+
+            let cachedVmSlug: string | undefined;
+            const getClientVmSlug = async () => {
+              if (!cachedVmSlug) {
+                cachedVmSlug = await resolvePrimaryVmSlug(undefined, cfg, identity);
+              }
+              return cachedVmSlug;
+            };
 
             const protectedSet = new Set((cfg.preserveWorkspaces ?? []).map((w) => w.toLowerCase()));
             for (const p of targetProjects) {
@@ -462,13 +559,28 @@ export class RagyDaemon {
                   }
                 }
                 await syncGitProject({ project: effectiveProject, direction, dryRun: msg.dryRun, onLine, signal: controller.signal });
+              } else if (identity?.role === 'client') {
+                const vmSlug = await getClientVmSlug();
+                await syncFolderProject({
+                  project: effectiveProject,
+                  role: 'client',
+                  vmSlug,
+                  freestyleApiKey: cfg.freestyleApiKey,
+                  direction,
+                  largeFileThresholdMB: cfg.largeFileThresholdMB,
+                  dryRun: msg.dryRun,
+                  force: msg.force,
+                  onLine,
+                  signal: controller.signal,
+                });
               } else {
                 const b = resolveBucket(buckets, p.bucketId);
                 await syncFolderProject({
                   project: effectiveProject,
+                  role: identity?.role,
                   bucket: b,
                   resticPassword: resticPass,
-                  direction: direction === 'pull' || (direction === 'sync' && identity?.role === 'client') ? 'pull' : 'push',
+                  direction: direction === 'pull' ? 'pull' : 'push',
                   largeFileThresholdMB: cfg.largeFileThresholdMB,
                   dryRun: msg.dryRun,
                   force: msg.force,
@@ -506,30 +618,20 @@ export class RagyDaemon {
                     ? { from: p.localPath, to: p.vmPath! }
                     : { from: p.vmPath!, to: p.localPath }
                 );
-              if (buckets.length === 0) {
+              if (identity?.role === 'client') {
+                const vmSlug = await getClientVmSlug();
+                await syncGeminiWithVm({
+                  vmSlug,
+                  direction,
+                  freestyleApiKey: cfg.freestyleApiKey,
+                  preserveWorkspaces: cfg.preserveWorkspaces,
+                  pathMappings,
+                  dryRun: msg.dryRun,
+                  onLine,
+                  signal: controller.signal,
+                });
+              } else if (buckets.length === 0) {
                 onLine('system', '[gemini] Skipping ~/.gemini Restic snapshot (no storage bucket configured yet).');
-              } else if (identity?.role === 'client') {
-                if (direction === 'pull' || direction === 'sync') {
-                  onLine('system', '[gemini] Pulling & merging Antigravity memory & chats onto Client...');
-                  await pullGeminiState({
-                    bucket: getPrimaryBucket(),
-                    resticPassword: resticPass,
-                    dryRun: msg.dryRun,
-                    preserveWorkspaces: cfg.preserveWorkspaces,
-                    pathMappings,
-                    onLine,
-                    signal: controller.signal,
-                  });
-                } else {
-                  onLine('system', '[gemini] Pushing Client Antigravity memory & chats for Server merge...');
-                  await pushGeminiState({
-                    bucket: getPrimaryBucket(),
-                    resticPassword: resticPass,
-                    dryRun: msg.dryRun,
-                    onLine,
-                    signal: controller.signal,
-                  });
-                }
               } else if (direction === 'pull') {
                 if (includeGemini === false) {
                   onLine('system', '[gemini] Keeping VM ~/.gemini intact (Server is source of truth).');
@@ -547,6 +649,15 @@ export class RagyDaemon {
                     await restartAgyTmux(onLine);
                   }
                 }
+                if (identity?.role === 'vm') {
+                  await pullVmPackages({
+                    bucket: getPrimaryBucket(),
+                    resticPassword: resticPass,
+                    dryRun: msg.dryRun,
+                    onLine,
+                    signal: controller.signal,
+                  });
+                }
               } else {
                 await pushGeminiState({
                   bucket: getPrimaryBucket(),
@@ -555,6 +666,15 @@ export class RagyDaemon {
                   onLine,
                   signal: controller.signal,
                 });
+                if (identity?.role === 'vm') {
+                  await pushVmPackages({
+                    bucket: getPrimaryBucket(),
+                    resticPassword: resticPass,
+                    dryRun: msg.dryRun,
+                    onLine,
+                    signal: controller.signal,
+                  });
+                }
               }
             }
             break;
@@ -703,6 +823,12 @@ export class RagyDaemon {
             break;
           }
 
+          case 'restart_agy': {
+            onLine('system', 'Restarting agy remote-control tmux session...');
+            await restartAgyTmux(onLine);
+            break;
+          }
+
           case 'account_save': {
             const name = String(msg.params.name || 'default');
             const saved = await saveAgyProfile(name, cfg.vaultMasterKey);
@@ -727,6 +853,13 @@ export class RagyDaemon {
           }
 
           case 'account_switch': {
+            if (identity?.role === 'client') {
+              throw new RagyError({
+                code: 'ERR_INVALID_INPUT',
+                message: 'Account switching is only supported on the server VM.',
+                remediation: 'Dispatch account_switch to the VM instead of the client.',
+              });
+            }
             const name = String(msg.params.name || msg.targetId || 'default');
             // If missing locally, attempt to restore encrypted bundle from Worker
             const localProfiles = await listAgyProfiles();
@@ -778,6 +911,32 @@ export class RagyDaemon {
 
           case 'backup_vm': {
             if (identity?.role === 'vm') {
+              const protectedSet = new Set((cfg.preserveWorkspaces ?? []).map((w) => w.toLowerCase()));
+              for (const p of projects) {
+                if (p.type !== 'folder') continue;
+                const projectDir = p.vmPath || p.localPath;
+                if (
+                  protectedSet.has(p.name.toLowerCase()) ||
+                  protectedSet.has(path.basename(projectDir).toLowerCase())
+                ) {
+                  onLine('system', `[protect] Skipping protected workspace '${p.name}' (${projectDir}).`);
+                  continue;
+                }
+                const effectiveProject = projectDir === p.localPath ? p : { ...p, localPath: projectDir };
+                const b = resolveBucket(buckets, p.bucketId);
+                await syncFolderProject({
+                  project: effectiveProject,
+                  role: 'vm',
+                  bucket: b,
+                  resticPassword: resticPass,
+                  direction: 'push',
+                  largeFileThresholdMB: cfg.largeFileThresholdMB,
+                  dryRun: msg.dryRun,
+                  force: msg.force,
+                  onLine,
+                  signal: controller.signal,
+                });
+              }
               await pushGeminiState({
                 bucket: getPrimaryBucket(),
                 resticPassword: resticPass,
@@ -791,12 +950,19 @@ export class RagyDaemon {
                 cfg,
                 identity
               );
+              const freestyleBin = await resolveFreestyleBinary({
+                onLog: (m) => onLine('system', m),
+              });
+              const expandedPath = await buildExpandedPath();
               onLine('system', `[vm] Triggering backup on '${slug}'...`);
               const res = await execCmd(
-                'freestyle',
+                freestyleBin,
                 ['vm', 'exec', slug, '--', 'bash', '-lc', '$HOME/.local/bin/ragy push --non-interactive'],
                 {
-                  env: cfg.freestyleApiKey ? { FREESTYLE_API_KEY: cfg.freestyleApiKey } : {},
+                  env: {
+                    PATH: expandedPath,
+                    ...(cfg.freestyleApiKey ? { FREESTYLE_API_KEY: cfg.freestyleApiKey } : {}),
+                  },
                   onLine,
                   signal: controller.signal,
                 }
@@ -896,6 +1062,9 @@ export class RagyDaemon {
           }
         }
       });
+
+      const elapsedSec = ((Date.now() - jobStartedAt) / 1000).toFixed(1);
+      onLine('system', `[✓] Job '${msg.jobType}' completed successfully in ${elapsedSec}s.`);
 
       this.sendWs({
         type: 'job:complete',

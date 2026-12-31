@@ -36,6 +36,15 @@ export async function ensureResticRepo(
   const check = await execCmd('restic', ['cat', 'config'], { env, signal: opts.signal });
   if (check.exitCode === 0) return;
 
+  const checkErr = `${check.stderr}\n${check.stdout}`.toLowerCase();
+  if (checkErr.includes('wrong password') || checkErr.includes('no key found')) {
+    throw new RagyError({
+      code: 'ERR_RESTIC_FAILED',
+      message: `Restic password mismatch for existing repo in '${bucket.label}'.`,
+      remediation: 'Ensure resticPassword in ~/.ragy/config.json matches the password used to initialize the bucket.',
+    });
+  }
+
   opts.onLine?.('system', `Initializing Restic repository in R2 bucket '${bucket.label}'...`);
   const initRes = await execCmd('restic', ['init'], { env, signal: opts.signal, onLine: opts.onLine });
   if (initRes.exitCode !== 0) {
@@ -86,6 +95,14 @@ export async function resticBackup(params: {
     onLine: params.onLine,
   });
   if (res.exitCode !== 0) {
+    const output = `${res.stderr}\n${res.stdout}`.toLowerCase();
+    if (output.includes('snapshot is empty')) {
+      params.onLine?.(
+        'system',
+        `[restic] Skipping '${params.sourcePath}': snapshot is empty (no non-excluded files).`
+      );
+      return;
+    }
     throw new RagyError({
       code: 'ERR_RESTIC_FAILED',
       message: `restic backup failed for '${params.sourcePath}' (exit ${res.exitCode}).`,

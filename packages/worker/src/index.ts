@@ -707,6 +707,113 @@ app.post('/api/alerts/:id/dismiss', async (c) => {
   });
 });
 
+// Telegram Bot & TelContent Receiver
+app.get('/api/telegram/config', async (c) => {
+  if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
+  return forwardToDo(c.env, '/internal/telegram/config', { method: 'GET' });
+});
+
+app.put('/api/telegram/config', async (c) => {
+  if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
+  let body: Record<string, unknown> = {};
+  try {
+    body = (await c.req.json()) as Record<string, unknown>;
+  } catch {
+    return c.json({ error: 'Invalid JSON body' }, 400);
+  }
+  const publicOrigin = new URL(c.req.url).origin;
+  return forwardToDo(c.env, '/internal/telegram/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...body, publicOrigin }),
+  });
+});
+
+app.delete('/api/telegram/config', async (c) => {
+  if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
+  return forwardToDo(c.env, '/internal/telegram/config', { method: 'DELETE' });
+});
+
+app.post('/api/telegram/allowed-ids', async (c) => {
+  if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
+  return forwardToDo(c.env, '/internal/telegram/allowed-ids', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: await c.req.text(),
+  });
+});
+
+app.delete('/api/telegram/allowed-ids/:id', async (c) => {
+  if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
+  return forwardToDo(c.env, `/internal/telegram/allowed-ids/${encodeURIComponent(c.req.param('id'))}`, {
+    method: 'DELETE',
+  });
+});
+
+app.get('/api/telegram/items', async (c) => {
+  if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
+  return forwardToDo(c.env, '/internal/telegram/items', { method: 'GET' });
+});
+
+app.post('/api/telegram/items/:id/retry', async (c) => {
+  if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
+  return forwardToDo(c.env, `/internal/telegram/items/${encodeURIComponent(c.req.param('id'))}/retry`, {
+    method: 'POST',
+  });
+});
+
+app.delete('/api/telegram/items/:id', async (c) => {
+  if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
+  return forwardToDo(c.env, `/internal/telegram/items/${encodeURIComponent(c.req.param('id'))}`, {
+    method: 'DELETE',
+  });
+});
+
+app.delete('/api/telegram/items', async (c) => {
+  if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
+  return forwardToDo(c.env, '/internal/telegram/items', { method: 'DELETE' });
+});
+
+app.post('/api/telegram/webhook/:secret', async (c) => {
+  return forwardToDo(c.env, `/internal/telegram/webhook/${encodeURIComponent(c.req.param('secret'))}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: await c.req.text(),
+  });
+});
+
+app.get('/api/telegram/file/:fileId', async (c) => {
+  const deviceId = await authenticateAgent(c.req.raw, c.env);
+  if (!deviceId) return c.json({ error: 'Unauthorized' }, 401);
+
+  const tokenRes = await forwardToDo(c.env, '/internal/telegram/bot-token', { method: 'GET' });
+  if (!tokenRes.ok) return c.json({ error: 'Bot not configured' }, 404);
+  const { botToken } = (await tokenRes.json()) as { botToken: string };
+
+  const fileId = c.req.param('fileId');
+  const metaRes = await fetch(
+    `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getFile?file_id=${encodeURIComponent(fileId)}`
+  );
+  const meta = (await metaRes.json()) as { ok: boolean; result?: { file_path?: string }; description?: string };
+  if (!meta.ok || !meta.result?.file_path) {
+    return c.json({ error: meta.description ?? 'Telegram getFile failed' }, 404);
+  }
+
+  const fileRes = await fetch(
+    `https://api.telegram.org/file/bot${encodeURIComponent(botToken)}/${meta.result.file_path}`
+  );
+  if (!fileRes.ok || !fileRes.body) {
+    return c.json({ error: `Failed to download Telegram file (${fileRes.status})` }, 502);
+  }
+
+  const headers = new Headers();
+  const ct = fileRes.headers.get('Content-Type');
+  if (ct) headers.set('Content-Type', ct);
+  const cl = fileRes.headers.get('Content-Length');
+  if (cl) headers.set('Content-Length', cl);
+  return new Response(fileRes.body, { status: 200, headers });
+});
+
 // WebSocket Endpoint (/ws?role=ui | /ws?role=agent)
 app.get('/ws', async (c) => {
   const upgradeHeader = c.req.header('Upgrade');

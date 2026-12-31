@@ -8,9 +8,12 @@ import {
   R2BucketCredentials,
   RagyError,
 } from '@remote-agy/core';
+import { readDeviceIdentity, readLocalConfig } from './config.js';
 import { execCmd } from './exec.js';
 import { scanLargeFiles } from './r2-router.js';
 import { resticBackup, resticRestore } from './restic.js';
+import { syncFolderWithUnison } from './unison-sync.js';
+import { resolvePrimaryVmSlug } from './vm-provisioner.js';
 
 export interface GitInspection {
   isGit: boolean;
@@ -275,19 +278,51 @@ export async function syncGitProject(params: {
 
 export async function syncFolderProject(params: {
   project: Project;
-  bucket: R2BucketCredentials;
-  resticPassword: string;
-  direction: 'push' | 'pull';
+  role?: 'client' | 'vm';
+  vmSlug?: string;
+  freestyleApiKey?: string;
+  bucket?: R2BucketCredentials;
+  resticPassword?: string;
+  direction: 'push' | 'pull' | 'sync';
   largeFileThresholdMB?: number;
   dryRun?: boolean;
   force?: boolean;
   onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void;
   signal?: AbortSignal;
 }): Promise<void> {
-  const { project, bucket, resticPassword, direction, dryRun, force, onLine, signal } = params;
-  const projectTag = `project:${project.id}`;
+  const { project, role, direction, dryRun, force, onLine, signal } = params;
 
-  if (direction === 'push') {
+  if (role === 'client') {
+    const vmSlug =
+      params.vmSlug ||
+      (await resolvePrimaryVmSlug(undefined, await readLocalConfig(), await readDeviceIdentity()));
+    await syncFolderWithUnison({
+      project,
+      vmSlug,
+      direction,
+      freestyleApiKey: params.freestyleApiKey,
+      largeFileThresholdMB: params.largeFileThresholdMB,
+      dryRun,
+      force,
+      onLine,
+      signal,
+    });
+    return;
+  }
+
+  const { bucket, resticPassword } = params;
+  if (!bucket || !resticPassword) {
+    throw new RagyError({
+      code: 'ERR_R2_CONNECTION',
+      message: `R2 bucket and Restic password are required to back up or restore folder '${project.name}'.`,
+      remediation: 'Configure a primary R2 bucket in the Web UI or via `ragy storage add`.',
+    });
+  }
+
+  const projectTag = `project:${project.id}`;
+  const resticDirection = direction === 'pull' ? 'pull' : 'push';
+
+  if (resticDirection === 'push') {
     if (!force) {
       const largeFiles = await scanLargeFiles(project.localPath, params.largeFileThresholdMB ?? 100);
       if (largeFiles.length > 0) {

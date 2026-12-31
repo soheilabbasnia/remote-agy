@@ -9,6 +9,7 @@ import { Command } from 'commander';
 import {
   formatErrorMessage,
   Project,
+  RagyError,
   randomBytes,
   SlugSchema,
   toHex,
@@ -32,12 +33,33 @@ import { RagyDaemon } from './daemon.js';
 import { runDoctor } from './doctor.js';
 import { diffEnvContent, discoverEnvFiles, sealEnvFile, syncProjectEnvFiles, unsealEnvBlob, writeRestoredEnvFile } from './env-vault.js';
 import { execCmd } from './exec.js';
-import { pullGeminiState, pushGeminiState } from './gemini-sync.js';
+import {
+  applyStagedGeminiState,
+  bridgeIdeAndCli,
+  checkpointGeminiSqliteDbs,
+  getGeminiDir,
+  pullGeminiState,
+  pushGeminiState,
+  stopAntigravityLanguageServer,
+  syncGeminiWithVm,
+  WorkspacePathMapping,
+} from './gemini-sync.js';
 import { inspectGitProject, syncFolderProject, syncGitProject } from './git-sync.js';
-import { buildExpandedPath, ensureClientPrerequisites } from './prereqs.js';
+import { buildExpandedPath, ensureClientPrerequisites, resolveFreestyleBinary } from './prereqs.js';
 import { resolveBucket } from './r2-router.js';
 import { resticBucketRawStats, resticForgetPrune, resticListSnapshots } from './restic.js';
 import { ensureCliSymlinks, formatSetupSummaryBox, runFullSetup } from './setup.js';
+import {
+  getVmPostProvisionScriptPath,
+  isValidAptPackageName,
+  isValidNpmPackageName,
+  pullVmPackages,
+  pushVmPackages,
+  readVmPackagesManifest,
+  refreshVmPackagesManifest,
+  sanitizePackageList,
+  writeVmPackagesManifest,
+} from './vm-packages.js';
 import { getVmLiveStatus, provisionFreestyleVm, resolvePrimaryVmSlug } from './vm-provisioner.js';
 
 const program = new Command();
@@ -119,7 +141,9 @@ async function runPairFlow(cmdOpts: { worker?: string; role: string; name: strin
   const { code, expiresAt } = (await res.json()) as { code: string; expiresAt: string };
 
   if (!asJson) {
-    process.stdout.write(`\n  Pairing Code: [ ${code} ]\n  Approve this code in the Web UI before ${expiresAt}\n  Waiting for approval...\n`);
+    process.stdout.write(
+      `\n  Pairing Code: [ ${code} ]\n  Open Web UI : ${workerUrl}\n  Approve this code in Devices -> Pair before ${expiresAt}\n  Waiting for approval...\n`
+    );
   }
 
   const deadline = Date.now() + 10 * 60 * 1000;
@@ -141,6 +165,91 @@ async function runPairFlow(cmdOpts: { worker?: string; role: string; name: strin
     }
   }
   throw new Error('Pairing timed out.');
+}
+
+const LAUNCHD_LABEL = 'com.remote-agy.ragyd';
+
+function getLaunchdUid(): number {
+  return typeof process.getuid === 'function' ? process.getuid() : 501;
+}
+
+function getLaunchdPlistPath(): string {
+  return path.join(os.homedir(), 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`);
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+async function writeLaunchdPlist(execPath: string, scriptPath: string): Promise<string> {
+  const home = os.homedir();
+  const launchAgentsDir = path.join(home, 'Library', 'LaunchAgents');
+  const logDir = path.join(home, '.ragy', 'logs');
+  await fs.mkdir(launchAgentsDir, { recursive: true });
+  await fs.mkdir(logDir, { recursive: true });
+
+  const expandedPath = await buildExpandedPath();
+  const stdoutLog = path.join(logDir, 'ragyd.stdout.log');
+  const stderrLog = path.join(logDir, 'ragyd.stderr.log');
+
+  const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${escapeXml(execPath)}</string>
+    <string>${escapeXml(scriptPath)}</string>
+    <string>daemon</string>
+    <string>start</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${escapeXml(home)}</string>
+    <key>PATH</key>
+    <string>${escapeXml(expandedPath)}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${escapeXml(stdoutLog)}</string>
+  <key>StandardErrorPath</key>
+  <string>${escapeXml(stderrLog)}</string>
+</dict>
+</plist>
+`;
+
+  const plistPath = getLaunchdPlistPath();
+  await fs.writeFile(plistPath, plist, 'utf8');
+  return plistPath;
+}
+
+async function startLaunchdService(execPath: string, scriptPath: string): Promise<string> {
+  const plistPath = await writeLaunchdPlist(execPath, scriptPath);
+  const uid = getLaunchdUid();
+  await execCmd('launchctl', ['bootout', `gui/${uid}/${LAUNCHD_LABEL}`]).catch(() => {});
+  await execCmd('launchctl', ['unload', plistPath]).catch(() => {});
+
+  const boot = await execCmd('launchctl', ['bootstrap', `gui/${uid}`, plistPath]);
+  if (boot.exitCode !== 0) {
+    const legacy = await execCmd('launchctl', ['load', '-w', plistPath]);
+    if (legacy.exitCode !== 0) {
+      throw new Error(
+        `Failed to load launchd service (${boot.stderr || legacy.stderr || `exit ${legacy.exitCode}`}).`
+      );
+    }
+  }
+  return plistPath;
 }
 
 async function writeSystemdServiceUnit(execPath: string, scriptPath: string): Promise<string> {
@@ -170,7 +279,7 @@ WantedBy=default.target
   return unitPath;
 }
 
-async function installAndStartDaemon(): Promise<'systemd' | 'background' | 'already-running'> {
+async function installAndStartDaemon(): Promise<'systemd' | 'launchd' | 'background' | 'already-running'> {
   const running = await queryDaemonIpc('status');
   if (running?.ok) return 'already-running';
 
@@ -185,6 +294,13 @@ async function installAndStartDaemon(): Promise<'systemd' | 'background' | 'alre
     } catch {
       // Fall back to detached background process
     }
+  } else if (os.platform() === 'darwin') {
+    try {
+      await startLaunchdService(execPath, scriptPath);
+      return 'launchd';
+    } catch {
+      // Fall back to detached background process
+    }
   }
 
   const child = spawn(execPath, [scriptPath, 'daemon', 'start'], {
@@ -193,6 +309,62 @@ async function installAndStartDaemon(): Promise<'systemd' | 'background' | 'alre
   });
   child.unref();
   return 'background';
+}
+
+function isLocalBinInPath(): boolean {
+  const localBin = path.resolve(os.homedir(), '.local', 'bin');
+  return (process.env.PATH || '')
+    .split(path.delimiter)
+    .filter(Boolean)
+    .some((entry) => path.resolve(entry) === localBin);
+}
+
+async function ensureShellPathConfigured(interactive: boolean, json: boolean): Promise<void> {
+  if (isLocalBinInPath() || json) return;
+
+  const home = os.homedir();
+  const shell = process.env.SHELL || '';
+  const useZsh = os.platform() === 'darwin' || shell.endsWith('zsh');
+  const rcName = useZsh ? '.zshrc' : '.bashrc';
+  const rcPath = path.join(home, rcName);
+  const exportLine = 'export PATH="$HOME/.local/bin:$PATH"';
+
+  let existing = '';
+  try {
+    existing = await fs.readFile(rcPath, 'utf8');
+  } catch {
+    // rc file may not exist yet
+  }
+
+  if (existing.includes('.local/bin')) {
+    process.stderr.write(
+      `[!] ~/.local/bin is in ~/${rcName} but not active in this shell yet. Run:\n    source ~/${rcName}\n`
+    );
+    return;
+  }
+
+  if (interactive) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const ans = await rl.question(
+        `[?] ~/.local/bin is not in your PATH. Add it to ~/${rcName} automatically? [Y/n]: `
+      );
+      if (!ans.trim() || /^y(es)?$/i.test(ans.trim())) {
+        const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+        await fs.appendFile(rcPath, `${prefix}\n# remote-agy CLI\n${exportLine}\n`, 'utf8');
+        process.stderr.write(
+          `[+] Added ~/.local/bin to ~/${rcName}. Run \`source ~/${rcName}\` (or open a new terminal) to use \`ragy\`.\n`
+        );
+        return;
+      }
+    } finally {
+      rl.close();
+    }
+  }
+
+  process.stderr.write(
+    `[!] ~/.local/bin is not in your PATH. Add it with:\n    echo '${exportLine}' >> ~/${rcName} && source ~/${rcName}\n`
+  );
 }
 
 async function runInitFlow(options: {
@@ -247,6 +419,7 @@ async function runInitFlow(options: {
 
   // Create ~/.local/bin/{ragy,remote-agy} symlinks
   await ensureCliSymlinks(process.argv[1]);
+  await ensureShellPathConfigured(!opts.nonInteractive && process.stdin.isTTY, opts.json);
   const binDir = path.join(os.homedir(), '.local', 'bin');
 
   if (!options.bootstrap) {
@@ -329,6 +502,12 @@ async function handleFullSetupCommand(cmdOpts: { worker?: string; role: string; 
     }
   );
   out(summary, gOpts.json, '\n' + formatSetupSummaryBox(summary));
+  if (!gOpts.json && !gOpts.dryRun && process.stdin.isTTY) {
+    const openCmd = os.platform() === 'darwin' ? 'open' : os.platform() === 'linux' ? 'xdg-open' : null;
+    if (openCmd) {
+      await execCmd(openCmd, [summary.workerUrl]).catch(() => {});
+    }
+  }
 }
 
 program
@@ -373,7 +552,7 @@ daemonCmd
 
 daemonCmd
   .command('status')
-  .description('Check daemon status via local IPC socket or systemd')
+  .description('Check daemon status via local IPC socket or OS service manager')
   .action(async () => {
     const gOpts = program.opts<{ json: boolean }>();
     const res = await queryDaemonIpc('status');
@@ -395,6 +574,17 @@ daemonCmd
         );
         return;
       }
+    } else if (os.platform() === 'darwin') {
+      const uid = getLaunchdUid();
+      const lctl = await execCmd('launchctl', ['print', `gui/${uid}/${LAUNCHD_LABEL}`]).catch(() => null);
+      if (lctl && lctl.exitCode === 0) {
+        out(
+          { ok: true, running: true, launchd: true },
+          gOpts.json,
+          `[+] ragyd is RUNNING (via launchd ${LAUNCHD_LABEL})`
+        );
+        return;
+      }
     }
     out({ ok: false, running: false }, gOpts.json, '[-] ragyd is NOT RUNNING');
   });
@@ -406,6 +596,10 @@ daemonCmd
     const gOpts = program.opts<{ json: boolean }>();
     if (os.platform() === 'linux') {
       await execCmd('systemctl', ['--user', 'stop', 'ragyd.service']).catch(() => {});
+    } else if (os.platform() === 'darwin') {
+      const uid = getLaunchdUid();
+      await execCmd('launchctl', ['bootout', `gui/${uid}/${LAUNCHD_LABEL}`]).catch(() => {});
+      await execCmd('launchctl', ['unload', getLaunchdPlistPath()]).catch(() => {});
     }
     const res = await queryDaemonIpc('stop');
     out(res ?? { ok: true }, gOpts.json, '[+] ragyd stopped.');
@@ -422,6 +616,13 @@ daemonCmd
         out({ ok: true, mode: 'systemd' }, gOpts.json, '[+] ragyd restarted (systemd).');
         return;
       }
+    } else if (os.platform() === 'darwin') {
+      const uid = getLaunchdUid();
+      const kick = await execCmd('launchctl', ['kickstart', '-k', `gui/${uid}/${LAUNCHD_LABEL}`]).catch(() => null);
+      if (kick && kick.exitCode === 0) {
+        out({ ok: true, mode: 'launchd' }, gOpts.json, '[+] ragyd restarted (launchd).');
+        return;
+      }
     }
     const stopped = await queryDaemonIpc('stop');
     if (stopped?.ok) {
@@ -433,18 +634,52 @@ daemonCmd
 
 daemonCmd
   .command('install-service')
-  .description('Install systemd user service on Linux')
+  .description('Install background service (systemd on Linux, launchd on macOS)')
   .action(async () => {
     const gOpts = program.opts<{ json: boolean }>();
     const execPath = process.execPath;
     const scriptPath = await fs.realpath(process.argv[1]!);
-    const unitPath = await writeSystemdServiceUnit(execPath, scriptPath);
-    await execCmd('systemctl', ['--user', 'enable', '--now', 'ragyd.service']);
-    out({ ok: true, unitPath }, gOpts.json, `[+] Installed and started systemd user service: ${unitPath}`);
+    if (os.platform() === 'darwin') {
+      const plistPath = await startLaunchdService(execPath, scriptPath);
+      out(
+        { ok: true, mode: 'launchd', plistPath },
+        gOpts.json,
+        `[+] Installed and started macOS LaunchAgent: ${plistPath}`
+      );
+      return;
+    }
+    if (os.platform() === 'linux') {
+      const unitPath = await writeSystemdServiceUnit(execPath, scriptPath);
+      await execCmd('systemctl', ['--user', 'enable', '--now', 'ragyd.service']);
+      out({ ok: true, mode: 'systemd', unitPath }, gOpts.json, `[+] Installed and started systemd user service: ${unitPath}`);
+      return;
+    }
+    throw new RagyError({
+      code: 'ERR_INVALID_INPUT',
+      message: `Service installation is not supported on platform '${os.platform()}'.`,
+      remediation: 'Run `ragy daemon start` to start the daemon manually.',
+    });
   });
 
-async function runCliSync(direction: 'sync' | 'push' | 'pull') {
+async function runCliSync(requestedDirection: 'sync' | 'push' | 'pull') {
   const gOpts = program.opts<{ json: boolean; dryRun: boolean; force: boolean }>();
+  const identity = await readDeviceIdentity();
+  let direction = requestedDirection;
+  if (identity?.role === 'client') {
+    if (direction === 'pull') {
+      throw new RagyError({
+        code: 'ERR_INVALID_INPUT',
+        message: 'Pulling from server or backup to client is disabled. Everything lives on the server and backup.',
+        remediation: 'Use `ragy push` to send changes from client to server.',
+      });
+    }
+    if (direction === 'sync') {
+      if (!gOpts.json) {
+        process.stdout.write('  [sync] Client is push-only; pushing client changes to server/backup.\n');
+      }
+      direction = 'push';
+    }
+  }
   const jobType = direction === 'sync' ? 'sync_all' : direction;
   const ipcRes = await queryDaemonIpc('dispatch', {
     jobType,
@@ -461,7 +696,6 @@ async function runCliSync(direction: 'sync' | 'push' | 'pull') {
   }
 
   const cfg = await readLocalConfig();
-  const identity = await readDeviceIdentity();
   const resticPass = cfg.resticPassword || cfg.vaultMasterKey || 'remote-agy-default';
 
   let projects: Project[] = cfg.cachedProjects;
@@ -493,9 +727,16 @@ async function runCliSync(direction: 'sync' | 'push' | 'pull') {
     }
   }
 
-  const primary = resolveBucket(buckets);
   const onLine = (_s: string, line: string) => {
     if (!gOpts.json) process.stdout.write(`  ${line}\n`);
+  };
+
+  let cachedVmSlug: string | undefined;
+  const getClientVmSlug = async () => {
+    if (!cachedVmSlug) {
+      cachedVmSlug = await resolvePrimaryVmSlug(undefined, cfg, identity);
+    }
+    return cachedVmSlug;
   };
 
   const protectedSet = new Set((cfg.preserveWorkspaces ?? []).map((w) => w.toLowerCase()));
@@ -528,13 +769,27 @@ async function runCliSync(direction: 'sync' | 'push' | 'pull') {
           }
         }
         await syncGitProject({ project: effectiveProject, direction, dryRun: gOpts.dryRun, onLine });
+      } else if (identity?.role === 'client') {
+        const vmSlug = await getClientVmSlug();
+        await syncFolderProject({
+          project: effectiveProject,
+          role: 'client',
+          vmSlug,
+          freestyleApiKey: cfg.freestyleApiKey,
+          direction,
+          largeFileThresholdMB: cfg.largeFileThresholdMB,
+          dryRun: gOpts.dryRun,
+          force: gOpts.force,
+          onLine,
+        });
       } else {
         const b = resolveBucket(buckets, p.bucketId);
         await syncFolderProject({
           project: effectiveProject,
+          role: identity?.role,
           bucket: b,
           resticPassword: resticPass,
-          direction: direction === 'pull' || (direction === 'sync' && identity?.role === 'client') ? 'pull' : 'push',
+          direction: direction === 'pull' ? 'pull' : 'push',
           largeFileThresholdMB: cfg.largeFileThresholdMB,
           dryRun: gOpts.dryRun,
           force: gOpts.force,
@@ -570,7 +825,21 @@ async function runCliSync(direction: 'sync' | 'push' | 'pull') {
         : { from: p.vmPath!, to: p.localPath }
     );
 
-  if (direction === 'pull' || (direction === 'sync' && identity?.role === 'client')) {
+  if (identity?.role === 'client') {
+    const vmSlug = await getClientVmSlug();
+    await syncGeminiWithVm({
+      vmSlug,
+      direction,
+      freestyleApiKey: cfg.freestyleApiKey,
+      preserveWorkspaces: cfg.preserveWorkspaces,
+      pathMappings,
+      dryRun: gOpts.dryRun,
+      onLine,
+    });
+  } else if (buckets.length === 0) {
+    onLine('system', '[gemini] Skipping ~/.gemini Restic snapshot (no storage bucket configured yet).');
+  } else if (direction === 'pull') {
+    const primary = resolveBucket(buckets);
     await pullGeminiState({
       bucket: primary,
       resticPassword: resticPass,
@@ -582,8 +851,25 @@ async function runCliSync(direction: 'sync' | 'push' | 'pull') {
     if (!gOpts.dryRun && identity?.role === 'vm') {
       await restartAgyTmux(onLine);
     }
+    if (identity?.role === 'vm') {
+      await pullVmPackages({
+        bucket: primary,
+        resticPassword: resticPass,
+        dryRun: gOpts.dryRun,
+        onLine,
+      });
+    }
   } else {
+    const primary = resolveBucket(buckets);
     await pushGeminiState({ bucket: primary, resticPassword: resticPass, dryRun: gOpts.dryRun, onLine });
+    if (identity?.role === 'vm') {
+      await pushVmPackages({
+        bucket: primary,
+        resticPassword: resticPass,
+        dryRun: gOpts.dryRun,
+        onLine,
+      });
+    }
   }
 
   out({ ok: true, direction, projectsSynced: projects.length }, gOpts.json, `[+] ${direction} completed.`);
@@ -685,6 +971,13 @@ envCmd
     const cfg = await readLocalConfig();
     const identity = await readDeviceIdentity();
     if (!identity || !cfg.vaultMasterKey) throw new Error('Device must be paired and Vault Master Key set.');
+    if (identity.role === 'client') {
+      throw new RagyError({
+        code: 'ERR_INVALID_INPUT',
+        message: 'Pulling .env files from Env Vault to client is disabled. Client is push-only.',
+        remediation: 'Use `ragy env push` to upload .env files from client to Env Vault.',
+      });
+    }
     const targets = projectName
       ? cfg.cachedProjects.filter((p) => p.name === projectName || p.id === projectName)
       : cfg.cachedProjects;
@@ -740,6 +1033,92 @@ vmCmd.command('status [slug]').action(async (slug?: string) => {
   out({ slug: targetSlug, output: res.stdout }, gOpts.json, res.stdout);
 });
 
+const pkgCmd = program.command('pkg').description('Manage custom VM packages (apt / npm -g / post-provision.sh)');
+
+async function maybeForwardPkgToVm(args: string[]): Promise<boolean> {
+  const identity = await readDeviceIdentity().catch(() => null);
+  if (identity?.role !== 'client') return false;
+  const cfg = await readLocalConfig();
+  const slug = await resolvePrimaryVmSlug(undefined, cfg, identity);
+  const freestyleBin = await resolveFreestyleBinary();
+  const quotedArgs = args.map((a) => `'${a.replace(/'/g, "'\\''")}'`).join(' ');
+  const res = await execCmd(
+    freestyleBin,
+    ['vm', 'exec', slug, '--', 'bash', '-lc', `"$HOME/.local/bin/ragy" pkg ${quotedArgs}`],
+    { env: cfg.freestyleApiKey ? { FREESTYLE_API_KEY: cfg.freestyleApiKey } : {} }
+  );
+  if (res.stdout) process.stdout.write(res.stdout);
+  if (res.stderr) process.stderr.write(res.stderr);
+  if (res.exitCode !== 0) {
+    process.exitCode = res.exitCode;
+  }
+  return true;
+}
+
+pkgCmd.command('list').description('List custom VM packages tracked for migration').action(async () => {
+  const gOpts = program.opts<{ json: boolean }>();
+  if (await maybeForwardPkgToVm(gOpts.json ? ['--json', 'list'] : ['list'])) return;
+  const manifest = await refreshVmPackagesManifest().catch(() => readVmPackagesManifest());
+  const lines = [
+    `apt (${manifest.apt.length}): ${manifest.apt.join(', ') || '(none)'}`,
+    `npm -g (${manifest.npmGlobal.length}): ${manifest.npmGlobal.join(', ') || '(none)'}`,
+    `post-provision.sh: ${getVmPostProvisionScriptPath()}`,
+  ];
+  out(manifest, gOpts.json, lines.join('\n'));
+});
+
+pkgCmd
+  .command('add <packages...>')
+  .option('--npm', 'Add as global npm package instead of apt')
+  .description('Pin custom packages so they are always installed on new VMs')
+  .action(async (packages: string[], opts: { npm?: boolean }) => {
+    const gOpts = program.opts<{ json: boolean }>();
+    const forwardArgs = ['add', ...(opts.npm ? ['--npm'] : []), ...packages];
+    if (await maybeForwardPkgToVm(gOpts.json ? ['--json', ...forwardArgs] : forwardArgs)) return;
+    const manifest = await readVmPackagesManifest();
+    if (opts.npm) {
+      const valid = sanitizePackageList(packages, isValidNpmPackageName);
+      manifest.npmGlobal = sanitizePackageList([...manifest.npmGlobal, ...valid], isValidNpmPackageName);
+    } else {
+      const valid = sanitizePackageList(packages, isValidAptPackageName);
+      manifest.pinnedApt = sanitizePackageList([...manifest.pinnedApt, ...valid], isValidAptPackageName);
+      const removedSet = new Set(valid);
+      manifest.removedApt = manifest.removedApt.filter((p) => !removedSet.has(p));
+      manifest.apt = sanitizePackageList([...manifest.apt, ...valid], isValidAptPackageName);
+    }
+    manifest.updatedAt = new Date().toISOString();
+    await writeVmPackagesManifest(manifest);
+    out(manifest, gOpts.json, `[+] Added ${packages.join(', ')}. Run \`ragy push\` (or wait for cron) to sync to R2.`);
+  });
+
+pkgCmd
+  .command('remove <packages...>')
+  .option('--npm', 'Remove global npm package from manifest')
+  .description('Remove packages from the VM migration manifest')
+  .action(async (packages: string[], opts: { npm?: boolean }) => {
+    const gOpts = program.opts<{ json: boolean }>();
+    const forwardArgs = ['remove', ...(opts.npm ? ['--npm'] : []), ...packages];
+    if (await maybeForwardPkgToVm(gOpts.json ? ['--json', ...forwardArgs] : forwardArgs)) return;
+    const manifest = await readVmPackagesManifest();
+    const removeSet = new Set(packages.map((p) => p.trim()));
+    if (opts.npm) {
+      manifest.npmGlobal = manifest.npmGlobal.filter((p) => !removeSet.has(p));
+    } else {
+      manifest.pinnedApt = manifest.pinnedApt.filter((p) => !removeSet.has(p));
+      manifest.apt = manifest.apt.filter((p) => !removeSet.has(p));
+      manifest.removedApt = sanitizePackageList([...manifest.removedApt, ...packages], isValidAptPackageName);
+    }
+    manifest.updatedAt = new Date().toISOString();
+    await writeVmPackagesManifest(manifest);
+    out(manifest, gOpts.json, `[+] Removed ${packages.join(', ')} from VM package manifest.`);
+  });
+
+pkgCmd.command('script').description('Show path to optional post-provision.sh').action(async () => {
+  const gOpts = program.opts<{ json: boolean }>();
+  const scriptPath = getVmPostProvisionScriptPath();
+  out({ path: scriptPath }, gOpts.json, scriptPath);
+});
+
 vmCmd.command('ssh [slug]').action(async (slug?: string) => {
   const cfg = await readLocalConfig();
   const identity = await readDeviceIdentity().catch(() => null);
@@ -755,16 +1134,22 @@ vmCmd.command('backup [slug]').action(async (slug?: string) => {
   const cfg = await readLocalConfig();
   const identity = await readDeviceIdentity().catch(() => null);
   const targetSlug = await resolvePrimaryVmSlug(slug, cfg, identity);
+  const freestyleBin = await resolveFreestyleBinary();
+  const expandedPath = await buildExpandedPath();
   const res = await execCmd(
-    'freestyle',
+    freestyleBin,
     ['vm', 'exec', targetSlug, '--', 'bash', '-lc', '$HOME/.local/bin/ragy push --non-interactive'],
     {
-      env: cfg.freestyleApiKey ? { FREESTYLE_API_KEY: cfg.freestyleApiKey } : {},
+      env: {
+        PATH: expandedPath,
+        ...(cfg.freestyleApiKey ? { FREESTYLE_API_KEY: cfg.freestyleApiKey } : {}),
+      },
       onLine: (_s, l) => {
         if (!gOpts.json) process.stdout.write(`  ${l}\n`);
       },
     }
   );
+  if (res.exitCode !== 0) process.exitCode = 1;
   out({ ok: res.exitCode === 0, slug: targetSlug }, gOpts.json, `[+] Backup triggered on '${targetSlug}'.`);
 });
 
@@ -937,6 +1322,14 @@ snapCmd.command('list').action(async () => {
 
 snapCmd.command('restore [snapshotId]').action(async (snapshotId?: string) => {
   const gOpts = program.opts<{ json: boolean; dryRun: boolean }>();
+  const identity = await readDeviceIdentity();
+  if (identity?.role === 'client') {
+    throw new RagyError({
+      code: 'ERR_INVALID_INPUT',
+      message: 'Restoring R2 snapshots onto client is disabled. Everything lives on the server and backup.',
+      remediation: 'Restore snapshots on the server VM (via Web UI or on the VM itself).',
+    });
+  }
   const cfg = await readLocalConfig();
   const pass = cfg.resticPassword || cfg.vaultMasterKey || 'remote-agy-default';
   const bucket = resolveBucket(cfg.cachedBuckets);
@@ -951,6 +1344,46 @@ snapCmd.command('restore [snapshotId]').action(async (snapshotId?: string) => {
   });
   out({ ok: true, snapshotId: snapshotId || 'latest' }, gOpts.json, `[+] Snapshot restored.`);
 });
+
+program
+  .command('gemini-merge-stage', { hidden: true })
+  .description('Merge staged ~/.ragy/gemini-stage into ~/.gemini and restart agy tmux session')
+  .option('--payload <base64>', 'Base64-encoded JSON options ({ preserveWorkspaces, pathMappings })')
+  .action(async (opts: { payload?: string }) => {
+    const gOpts = program.opts<{ json: boolean }>();
+    const onLine = (_s: string, line: string) => {
+      if (!gOpts.json) process.stdout.write(`  ${line}\n`);
+    };
+    let payload: { preserveWorkspaces?: string[]; pathMappings?: WorkspacePathMapping[] } = {};
+    if (opts.payload) {
+      payload = JSON.parse(Buffer.from(opts.payload, 'base64').toString('utf8')) as typeof payload;
+    }
+    await execCmd('tmux', ['kill-session', '-t', 'agy']).catch(() => {});
+    await execCmd('pkill', ['-x', 'agy']).catch(() => {});
+    await stopAntigravityLanguageServer(onLine);
+    await applyStagedGeminiState({
+      preserveWorkspaces: payload.preserveWorkspaces,
+      pathMappings: payload.pathMappings,
+      onLine,
+    });
+    await restartAgyTmux(onLine);
+    out({ ok: true }, gOpts.json, '[+] Merged staged ~/.gemini and restarted agy.');
+  });
+
+program
+  .command('gemini-bridge', { hidden: true })
+  .description('Checkpoint SQLite WALs and bridge IDE <-> CLI state in ~/.gemini')
+  .action(async () => {
+    const gOpts = program.opts<{ json: boolean }>();
+    const onLine = (_s: string, line: string) => {
+      if (!gOpts.json) process.stdout.write(`  ${line}\n`);
+    };
+    const geminiDir = getGeminiDir();
+    await checkpointGeminiSqliteDbs(geminiDir);
+    await bridgeIdeAndCli(onLine);
+    await checkpointGeminiSqliteDbs(geminiDir);
+    out({ ok: true }, gOpts.json, '[+] Bridged IDE <-> CLI state in ~/.gemini.');
+  });
 
 program
   .command('doctor')
