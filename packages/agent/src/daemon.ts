@@ -188,7 +188,7 @@ export class RagyDaemon {
         os: os.platform(),
         arch: os.arch(),
         activeAccount,
-        version: '0.12.0',
+        version: '0.13.0',
       });
 
       if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);

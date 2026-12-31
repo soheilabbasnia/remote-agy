@@ -2,6 +2,26 @@
 
 All notable changes to `remote-agy` are documented in this file.
 
+## [0.13.0] - 2026-12-31
+
+### Added
+- **VM Custom Packages Sync (`ragy pkg`)**: Added `ragy pkg <list|add|remove|script>` (`vm-packages.ts`) to track custom `apt` packages, global `npm -g` packages, and `~/.ragy/post-provision.sh` so VM software environments are automatically restored across provisions and 30-day migrations.
+- **Telegram Receiver & Bot Integration**: Added Telegram bot proxy/webhook support in the Cloudflare Worker (`packages/worker/src/telegram.ts`), a dedicated `TelegramView` in the Web Dashboard, and `telegram-receiver.ts` on agents to sync messages and media into `~/TelContent`.
+- **Unison 2-Way Folder Sync**: Added `unison-sync.ts` for fast bidirectional folder synchronization via Unison v2.53.7 alongside Restic backups, with automatic Unison installation in `prereqs.ts`.
+- **One-Command Interactive Installer (`install.sh`)**: Added `./install.sh` supporting `--full` (first-time Cloudflare Worker, R2, and Web UI setup) and `--join` (connecting a new client machine).
+- **Auto-Rebase on Git Push Conflict & Project `.env*` Sync**: `git-sync.ts` now automatically stashes, fetches, rebases, and retries push when the remote branch is ahead, and syncs project `.env*` files via the encrypted Env Vault.
+
+### Changed
+- **Client vs. Server Separation**: `agy` and `tmux` remain strictly optional on client machines (`doctor.ts`, `prereqs.ts`); users can start directly from the cloud VM and Web Dashboard without installing Antigravity locally.
+- **Non-Interactive CLI Flags**: Split `-y, --yes` and `--non-interactive` flags for `sync`, `push`, and `pull`.
+
+### Fixed
+- **Primary VM Slug Resolution**: `resolvePrimaryVmSlug` now resolves the configured primary VM slug instead of falling back to `agy-vm`.
+- **Auto-Restart `agy --remote-control` & Systemd Linger**: `tmux` session `agy` runs in a resilient auto-restart loop, and `loginctl enable-linger` is enabled during Linux service setup.
+- **Gemini Sync Remapping**: Improved case-insensitive project path remapping (`/home/ubuntu/projects` vs `Projects`) and protobuf summary rebuilds.
+
+---
+
 ## [0.12.0] - 2026-12-06
 
 ### Added

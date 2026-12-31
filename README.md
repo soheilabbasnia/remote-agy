@@ -11,15 +11,17 @@ Git-like synchronization and remote-control platform for **Antigravity CLI (`agy
 
 ---
 
-## Installation (macOS & Linux)
+## Installation (macOS, Linux & Windows)
+
+> **Note:** You do **not** need Antigravity (`agy`) installed on your laptop/client. `agy` is automatically installed and managed on the cloud VM; your local machine only needs `ragy` if you want local project/file sync or to provision VMs from your CLI. You can also manage everything directly from the **Web Dashboard** in any browser.
 
 ### Prerequisites
 
 - **Node.js 20+** (`node -v`)
 - **Git**
-- **macOS**: [Homebrew](https://brew.sh) (recommended — the installer uses it to install `restic`, `gh`, and `node` if missing)
+- **Restic** & **GitHub CLI (`gh`)** (installed automatically on macOS via Homebrew; install via your package manager on Linux/WSL2)
 
-### Option 1: One-Command Installer (Recommended)
+### 1. macOS & Linux (One-Command Installer)
 
 ```bash
 git clone <YOUR_REPO_URL> remote-agy
@@ -27,37 +29,67 @@ cd remote-agy
 ./install.sh
 ```
 
-The interactive installer will:
-1. Check **Node.js >= 20** (and offer to install it via Homebrew on macOS if missing).
-2. Install missing macOS tools (`restic`, `gh`) via Homebrew.
-3. Run `npm install` and `npm run build`.
-4. Add `~/.local/bin` to `~/.zshrc` (or `~/.bashrc`) so `ragy` works in any terminal.
-5. Let you choose between:
-   - **Full setup (`./install.sh --full`, default)** — *Zero-config setup:*
-     - Opens **Cloudflare OAuth login** in your browser and grabs the token automatically.
+The interactive installer (`install.sh`) supports both **macOS** and **Linux**:
+1. Checks **Node.js >= 20** (offers Homebrew installation on macOS if missing).
+2. On **macOS**, installs `restic` and `gh` via Homebrew if missing. On **Linux**, install `restic` and `gh` beforehand if needed (e.g., `sudo apt install restic gh` on Ubuntu/Debian, `sudo pacman -S restic github-cli` on Arch, or `sudo dnf install restic gh` on Fedora).
+3. Runs `npm install` and `npm run build`.
+4. Adds `~/.local/bin` to `~/.zshrc` (macOS/zsh) or `~/.bashrc` (Linux/bash) so `ragy` works in any terminal.
+5. Lets you choose between:
+   - **Full setup (`./install.sh --full`, default)** — *Zero-config first-time setup:*
+     - Opens **Cloudflare OAuth login** in your browser and captures the token automatically.
      - Auto-generates all encryption keys & admin password (`~/.ragy/config.json`).
-     - Creates the **R2 bucket**, builds & deploys the **Cloudflare Worker + Web Dashboard**, auto-pairs your Mac, starts the **macOS LaunchAgent** (`~/Library/LaunchAgents/com.remote-agy.ragyd.plist`), and opens your **Panel URL** in the browser.
-   - **Join an existing panel (`./install.sh --join`)** — *Connect a second Mac/laptop to an already-deployed Worker:*
+     - Creates the **R2 bucket**, builds & deploys the **Cloudflare Worker + Web Dashboard**, auto-pairs your machine, starts the background service (**LaunchAgent** on macOS or **systemd `--user`** on Linux), and opens your **Panel URL** in the browser.
+   - **Join an existing panel (`./install.sh --join`)** — *Connect a new client machine to an already-deployed Worker:*
      - Prompts for your **Cloudflare Worker URL** and **Vault Master Key** (the client-side AES-256-GCM key used to encrypt `.env` files and Restic backups).
      - Auto-installs **Unison v2.53.7** and **Freestyle CLI**, displays a **6-digit Pairing Code**, and starts the background daemon.
-6. Run `ragy doctor` to verify all checks pass.
+6. Runs `ragy doctor` to verify all checks pass.
 
 After installation, reload your shell:
 
 ```bash
-source ~/.zshrc   # or open a new terminal
+# macOS (zsh) / Linux (bash)
+source ~/.zshrc   # or: source ~/.bashrc
 ragy doctor
 ragy daemon status
 ```
 
 ---
 
-### Option 2: Manual Step-by-Step Setup
+### 2. Windows
+
+`ragyd` uses POSIX background services (`systemd`/`launchd`) and Unix domain sockets (`~/.ragy/daemon.sock`), so on Windows you have two options:
+
+- **Option A — WSL2 (Recommended for local + server sync):**
+  1. Open PowerShell as Administrator and install WSL2 with Ubuntu (skip if already installed):
+     ```powershell
+     wsl --install -d Ubuntu
+     ```
+  2. Open the **Ubuntu (WSL2)** terminal, install prerequisites (`git`, `restic`, `gh`, and Node.js 20+), and run the standard Linux installer:
+     ```bash
+     sudo apt update && sudo apt install -y git curl restic gh
+     curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+     sudo apt install -y nodejs
+
+     git clone <YOUR_REPO_URL> remote-agy
+     cd remote-agy
+     ./install.sh
+     ```
+  3. Keep your synced projects inside the Linux filesystem (e.g., `~/Projects`) for best performance with Git, Restic, and Unison.
+
+- **Option B — Server-Only (Zero local install):**
+  If you already have a deployed Worker and cloud VM, you do not need to install anything on Windows—open your **Web Dashboard** URL in any browser to manage VMs, Antigravity accounts, Telegram sync, and backups directly on the server.
+
+---
+
+### 3. Manual Step-by-Step Setup (macOS / Linux / WSL2)
 
 1. **Install dependencies and build:**
    ```bash
-   # On macOS (optional but recommended):
+   # macOS (Homebrew):
    brew install node restic gh
+
+   # Ubuntu / Debian (Linux & WSL2):
+   # sudo apt update && sudo apt install -y git restic gh
 
    npm install
    npm run build
@@ -69,10 +101,13 @@ ragy daemon status
    ```
    *(Or run `node packages/agent/dist/cli.js setup` for a brand-new Cloudflare deployment.)*
 
-3. **Ensure `~/.local/bin` is in your `PATH` (macOS zsh):**
+3. **Ensure `~/.local/bin` is in your `PATH`:**
    ```bash
-   echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
-   source ~/.zshrc
+   # zsh (macOS):
+   echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+
+   # bash (Linux / WSL2):
+   echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
    ```
 
 4. **Verify everything:**
@@ -112,6 +147,7 @@ ragy daemon install-service  # Re-install launchd (macOS) or systemd (Linux) ser
 - `ragy push` / `ragy pull` — Directional sync.
 - `ragy env <list|diff|push|pull> [project]` — Manage AES-256-GCM encrypted `.env*` files.
 - `ragy vm <list|provision|status|ssh|backup|migrate> [slug]` — Freestyle VM lifecycle.
+- `ragy pkg <list|add|remove|script>` — Manage custom VM packages (`apt` / `npm -g` / `post-provision.sh`) preserved across VM migrations.
 - `ragy account <list|save|add|switch> [name]` — Safe allowlisted Antigravity Pro switcher.
 - `ragy storage <list|stats|prune>` — Multi-account R2 storage pool.
 - `ragy snapshots <list|restore> [id]` — Point-in-time Restic snapshots.
