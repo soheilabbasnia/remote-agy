@@ -136,7 +136,11 @@ async function defaultRunInteractive(
   cwd?: string
 ): Promise<number> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, [...args], { cwd, stdio: 'inherit' });
+    const child = spawn(cmd, [...args], {
+      cwd,
+      stdio: 'inherit',
+      env: { ...process.env, ...getWranglerEnv() },
+    });
     child.on('error', reject);
     child.on('close', (code) => resolve(code ?? 1));
   });
@@ -230,17 +234,23 @@ export async function ensureCliSymlinks(
 
 export function getWranglerEnv(): Record<string, string> {
   const home = os.homedir();
-  const xdgConfigHome = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
-  return {
-    HOME: home,
-    XDG_CONFIG_HOME: xdgConfigHome,
-  };
+  const env: Record<string, string> = { HOME: home };
+  // On macOS, Wrangler defaults to ~/Library/Preferences/.wrangler when
+  // XDG_CONFIG_HOME is unset. Forcing ~/.config breaks auth lookup after
+  // interactive `wrangler login` unless XDG_CONFIG_HOME was already set.
+  if (process.env.XDG_CONFIG_HOME) {
+    env.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME;
+  } else if (process.platform !== 'darwin') {
+    env.XDG_CONFIG_HOME = path.join(home, '.config');
+  }
+  return env;
 }
 
 async function readWranglerOAuthToken(): Promise<string | null> {
   const home = os.homedir();
   const xdgConfigHome = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
   const candidates = [
+    path.join(home, 'Library', 'Preferences', '.wrangler', 'config', 'default.toml'),
     path.join(home, '.wrangler', 'config', 'default.toml'),
     path.join(xdgConfigHome, '.wrangler', 'config', 'default.toml'),
     path.join(home, '.config', '.wrangler', 'config', 'default.toml'),
