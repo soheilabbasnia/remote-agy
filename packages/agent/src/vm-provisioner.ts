@@ -143,11 +143,20 @@ async function installRagyBinaryOnVm(
       if (idx === 1 || idx === totalChunks || idx % 4 === 0) {
         opts.onLine?.('system', `[vm] Uploading ragy bundle chunk ${idx}/${totalChunks}...`);
       }
-      const appendRes = await vmExec(
+      let appendRes = await vmExec(
         slug,
         `cat <<'RAGY_B64_EOF' >> /tmp/ragy-bundle.b64\n${chunk}\nRAGY_B64_EOF`,
         opts
       );
+      for (let attempt = 2; appendRes.exitCode !== 0 && attempt <= 3 && !opts.signal?.aborted; attempt++) {
+        opts.onLine?.('system', `[vm] Retrying bundle chunk ${idx}/${totalChunks} (attempt ${attempt}/3)...`);
+        await new Promise((r) => setTimeout(r, 1500 * attempt));
+        appendRes = await vmExec(
+          slug,
+          `cat <<'RAGY_B64_EOF' >> /tmp/ragy-bundle.b64\n${chunk}\nRAGY_B64_EOF`,
+          opts
+        );
+      }
       if (appendRes.exitCode !== 0) {
         throw new RagyError({
           code: 'ERR_FREESTYLE_FAILED',
@@ -238,6 +247,7 @@ async function installRagyBinaryOnVm(
 export function buildVmReadyCheckScript(): string {
   return [
     'NODE_MAJOR=$(node -v 2>/dev/null | sed -E \'s/^v([0-9]+).*/\\1/\' || true)',
+    '[ -s "$HOME/.ragy/device.json" ]',
     '[ -x "$HOME/.local/bin/agy" ]',
     '[ -x "$HOME/.local/bin/ragy" ]',
     `([ -x "$HOME/.local/bin/unison" ] && "$HOME/.local/bin/unison" -version 2>/dev/null | grep -q "${UNISON_VERSION}")`,
@@ -371,12 +381,16 @@ export async function provisionFreestyleVm(opts: ProvisionVmOptions): Promise<vo
     if (opts.team) createArgs.push('--team', opts.team);
     onLine?.('system', `[vm 1/8] Creating VM '${slug}' from snapshot '${snapshot}'...`);
     const createRes = await execCmd(freestyleBin, createArgs, { env, onLine, signal: opts.signal });
-    if (createRes.exitCode !== 0) {
+    const createOut = `${createRes.stdout}\n${createRes.stderr}`;
+    if (createRes.exitCode !== 0 && !/already used/i.test(createOut)) {
       throw new RagyError({
         code: 'ERR_FREESTYLE_FAILED',
         message: `Failed to create Freestyle VM '${slug}' (exit ${createRes.exitCode}).`,
         remediation: 'Verify FREESTYLE_API_KEY and `freestyle` CLI authentication.',
       });
+    }
+    if (createRes.exitCode !== 0) {
+      onLine?.('system', `[vm] '${slug}' already exists on Freestyle — continuing provisioning...`);
     }
   } else if (!opts.force) {
     const readyCheck = await vmExec(slug, buildVmReadyCheckScript(), opts);
@@ -578,10 +592,10 @@ export async function provisionFreestyleVm(opts: ProvisionVmOptions): Promise<vo
     );
   }
 
-  onLine?.('system', '[vm 6/8] Cloning Git projects, restoring non-Git folders, & injecting .env files...');
+  onLine?.('system', '[vm 6/8] Creating ~/Projects, cloning Git projects, restoring non-Git folders, & injecting .env files...');
   await vmExec(
     slug,
-    'if [ -x "$HOME/.local/bin/ragy" ]; then "$HOME/.local/bin/ragy" pull --non-interactive || true; fi',
+    'mkdir -p "$HOME/Projects" && if [ -x "$HOME/.local/bin/ragy" ]; then "$HOME/.local/bin/ragy" pull --non-interactive || true; fi',
     opts
   );
 
@@ -605,32 +619,40 @@ export async function ensureAgyPatchedOnVm(
 ): Promise<void> {
   const script = [
     'set -e',
-    'PATCHER_DIR="$HOME/.ragy/open-antigravity-patcher"',
+    'PATCHER_DIR="$HOME/.ragy/eligibility-antigravity-patcher"',
     'mkdir -p "$HOME/.ragy"',
     'if [ -d "${PATCHER_DIR}/.git" ]; then',
-    '  git -C "$PATCHER_DIR" remote set-url origin https://github.com/trustybird/AvenCores-open-antigravity-patcher.git',
+    '  git -C "$PATCHER_DIR" remote set-url origin https://github.com/QNIX-Dev/eligibility-antigravity-patcher.git',
     '  git -C "$PATCHER_DIR" pull --ff-only >/dev/null 2>&1 || true',
     'else',
     '  rm -rf "$PATCHER_DIR"',
-    '  git clone --depth=1 https://github.com/trustybird/AvenCores-open-antigravity-patcher.git "$PATCHER_DIR"',
+    '  git clone --depth=1 https://github.com/QNIX-Dev/eligibility-antigravity-patcher.git "$PATCHER_DIR"',
     'fi',
     'AGY_BIN="$HOME/.local/bin/agy"',
     'test -x "$AGY_BIN" || { echo "Error: $AGY_BIN not found or not executable" >&2; exit 1; }',
     'command -v python3 >/dev/null 2>&1 || { echo "Error: python3 not found" >&2; exit 1; }',
-    'test -d "${PATCHER_DIR}/source" || { echo "Error: ${PATCHER_DIR}/source not found" >&2; exit 1; }',
-    'python3 -c "import packaging" >/dev/null 2>&1 || pip3 install --quiet --break-system-packages packaging >/dev/null 2>&1 || pip3 install --quiet packaging >/dev/null 2>&1 || true',
-    'STATUS="$(PYTHONPATH="${PATCHER_DIR}/source" python3 -c "from patcher.agy.patcher import get_status; print(get_status(\\"${AGY_BIN}\\")[0])")"',
-    'if [ "$STATUS" = "patched" ]; then',
+    'if python3 "${PATCHER_DIR}/manager.py" --path-cli "$AGY_BIN" status cli | grep -q "status: patched"; then',
     '  echo "[+] agy CLI is already patched."',
     'else',
-    '  echo "[*] Patching agy CLI (${STATUS})..."',
+    '  echo "[*] Patching agy CLI via QNIX-Dev/eligibility-antigravity-patcher..."',
     '  tmux kill-session -t agy 2>/dev/null || true',
     '  pkill -x agy 2>/dev/null || true',
     '  sleep 1',
-    '  PYTHONPATH="${PATCHER_DIR}/source" python3 -c "from patcher.agy.patcher import do_patch_agy, get_status; do_patch_agy(\\"${AGY_BIN}\\"); st = get_status(\\"${AGY_BIN}\\")[0]; print(\\"Patch status:\\", st); assert st == \\"patched\\", f\\"Expected patched, got {st}\\""',
+    '  python3 "${PATCHER_DIR}/manager.py" --path-cli "$AGY_BIN" patch cli',
+    '  python3 "${PATCHER_DIR}/manager.py" --path-cli "$AGY_BIN" status cli | grep -q "status: patched"',
+    '  echo "[+] agy CLI patched successfully."',
     'fi',
   ].join('\n');
-  const res = await vmExec(slug, script, opts);
+  let res = await vmExec(slug, script, opts);
+  const patchOut = `${res.stdout}\n${res.stderr}`;
+  if (
+    res.exitCode !== 0 &&
+    !opts.signal?.aborted &&
+    !/gate signature not found|unsupported version/i.test(patchOut)
+  ) {
+    opts.onLine?.('system', '[vm] Retrying agy patcher once after transient failure...');
+    res = await vmExec(slug, script, opts);
+  }
   if (res.exitCode !== 0) {
     throw new RagyError({
       code: 'ERR_FREESTYLE_FAILED',

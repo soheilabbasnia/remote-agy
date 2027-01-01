@@ -33,9 +33,9 @@ function uint8ArrayToBase64Url(bytes: Uint8Array): string {
 }
 
 async function getSessionHmacKey(env: WorkerEnv): Promise<CryptoKey | null> {
-  const secret = env.ADMIN_PASSWORD;
+  const secret = env.ADMIN_PASSWORD || env.ENCRYPTION_KEY;
   if (!secret) return null;
-  const material = `${secret}:${env.ENCRYPTION_KEY ?? ''}`;
+  const material = `${env.ADMIN_PASSWORD ?? ''}:${env.ENCRYPTION_KEY ?? ''}`;
   const raw = new TextEncoder().encode(material);
   return crypto.subtle.importKey(
     'raw',
@@ -44,6 +44,57 @@ async function getSessionHmacKey(env: WorkerEnv): Promise<CryptoKey | null> {
     false,
     ['sign', 'verify']
   );
+}
+
+const PBKDF2_ITERATIONS = 100_000;
+
+export async function hashPassword(
+  password: string,
+  saltB64?: string
+): Promise<{ hash: string; salt: string }> {
+  const saltBytes = saltB64
+    ? base64UrlToUint8Array(saltB64)
+    : crypto.getRandomValues(new Uint8Array(16));
+  const saltCopy = new Uint8Array(saltBytes.byteLength);
+  saltCopy.set(saltBytes);
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: saltCopy.buffer,
+      iterations: PBKDF2_ITERATIONS,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256
+  );
+  return {
+    hash: uint8ArrayToBase64Url(new Uint8Array(bits)),
+    salt: uint8ArrayToBase64Url(saltCopy),
+  };
+}
+
+export async function verifyPasswordHash(
+  password: string,
+  expectedHash: string,
+  salt: string
+): Promise<boolean> {
+  if (!password || !expectedHash || !salt) return false;
+  const { hash } = await hashPassword(password, salt);
+  const a = new TextEncoder().encode(hash);
+  const b = new TextEncoder().encode(expectedHash);
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i]! ^ b[i]!;
+  }
+  return diff === 0;
 }
 
 /**
@@ -65,18 +116,31 @@ export async function verifyAdminPassword(password: string, env: WorkerEnv): Pro
   return diff === 0;
 }
 
+export interface SessionIdentity {
+  sub: string;
+  username: string;
+  role: 'admin' | 'user';
+  email?: string;
+}
+
 export async function createSessionToken(
   env: WorkerEnv,
+  identity?: SessionIdentity,
   ttlSeconds = DEFAULT_SESSION_TTL_SEC
 ): Promise<string> {
   const key = await getSessionHmacKey(env);
   if (!key) {
-    throw new Error('ADMIN_PASSWORD is not configured');
+    throw new Error('ADMIN_PASSWORD or ENCRYPTION_KEY is not configured');
   }
   const nowSec = Math.floor(Date.now() / 1000);
+  const sub = identity?.sub ?? 'admin';
+  const username = identity?.username ?? 'admin';
+  const role = identity?.role ?? 'admin';
   const payload = {
-    sub: 'admin',
-    email: 'admin@ragy.local',
+    sub,
+    username,
+    role,
+    email: identity?.email ?? `${username}@ragy.local`,
     iat: nowSec,
     exp: nowSec + ttlSeconds,
   };
@@ -113,14 +177,20 @@ export async function verifySessionToken(
 
     const payload = JSON.parse(
       new TextDecoder().decode(base64UrlToUint8Array(payloadB64))
-    ) as { sub?: string; email?: string; exp?: number };
+    ) as { sub?: string; username?: string; role?: 'admin' | 'user'; email?: string; exp?: number };
 
     const nowSec = Math.floor(Date.now() / 1000);
     if (!payload.exp || payload.exp < nowSec) return null;
 
+    const sub = payload.sub ?? 'admin';
+    const username = payload.username ?? (sub === 'admin' ? 'admin' : sub);
+    const role = payload.role === 'user' ? 'user' : 'admin';
+
     return {
-      email: payload.email ?? 'admin@ragy.local',
-      sub: payload.sub ?? 'admin',
+      email: payload.email ?? `${username}@ragy.local`,
+      sub,
+      username,
+      role,
     };
   } catch {
     return null;
@@ -177,6 +247,8 @@ async function getAccessJwks(teamDomain: string): Promise<JwkKey[]> {
 export interface VerifiedUiUser {
   email: string;
   sub: string;
+  username: string;
+  role: 'admin' | 'user';
 }
 
 export async function verifyCloudflareAccessJwt(
@@ -184,7 +256,7 @@ export async function verifyCloudflareAccessJwt(
   env: WorkerEnv
 ): Promise<VerifiedUiUser | null> {
   if (env.DEV_AUTH_BYPASS === 'true') {
-    return { email: 'dev@localhost', sub: 'dev-user' };
+    return { email: 'dev@localhost', sub: 'dev-user', username: 'dev', role: 'admin' };
   }
 
   const teamDomain = env.CF_ACCESS_TEAM_DOMAIN;
@@ -240,9 +312,12 @@ export async function verifyCloudflareAccessJwt(
     );
 
     if (!valid) return null;
+    const email = payload.email ?? 'access-user';
     return {
-      email: payload.email ?? 'access-user',
+      email,
       sub: payload.sub ?? 'access-sub',
+      username: email.split('@')[0] || 'access-user',
+      role: 'admin',
     };
   } catch {
     return null;
@@ -254,7 +329,10 @@ export async function verifyUiRequest(
   env: WorkerEnv
 ): Promise<{ user: VerifiedUiUser; authMethod: 'dev' | 'access' | 'session' } | null> {
   if (env.DEV_AUTH_BYPASS === 'true') {
-    return { user: { email: 'dev@localhost', sub: 'dev-user' }, authMethod: 'dev' };
+    return {
+      user: { email: 'dev@localhost', sub: 'dev-user', username: 'dev', role: 'admin' },
+      authMethod: 'dev',
+    };
   }
 
   const jwt = req.headers.get('Cf-Access-Jwt-Assertion') ?? '';

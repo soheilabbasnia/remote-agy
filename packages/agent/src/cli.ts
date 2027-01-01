@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
@@ -108,8 +108,8 @@ async function queryDaemonIpc(cmd: string, params?: Record<string, unknown>): Pr
 
 program
   .name('ragy')
-  .description('remote-agy v0.13.0 — Git-like sync & remote control for Antigravity CLI')
-  .version('0.13.0')
+  .description('remote-agy v0.14.0 — Git-like sync & remote control for Antigravity CLI')
+  .version('0.14.0')
   .option('--json', 'Output structured JSON', false)
   .option('--dry-run', 'Preview actions without modifying state', false)
   .option('--non-interactive', 'Skip confirmation prompts', false)
@@ -535,7 +535,31 @@ program
   .action(async (cmdOpts: { worker?: string; role: string; name: string }) => {
     const gOpts = program.opts<{ json: boolean }>();
     const deviceId = await runPairFlow(cmdOpts, gOpts.json);
-    out({ ok: true, deviceId }, gOpts.json, `[+] Device paired successfully! Identity saved to ~/.ragy/device.json (0600).`);
+    if (cmdOpts.worker?.trim()) {
+      const cfg = await readLocalConfig();
+      await writeLocalConfig({ ...cfg, workerUrl: cmdOpts.worker.trim().replace(/\/+$/, '') });
+    }
+    // Automatically restart/start background daemon so the user never has to run it manually
+    let daemonRestarted = false;
+    try {
+      const selfEntry = process.argv[1];
+      if (selfEntry) {
+        const res = spawnSync(process.execPath, [selfEntry, 'daemon', 'restart'], {
+          stdio: gOpts.json ? 'ignore' : 'inherit',
+          timeout: 15000,
+        });
+        daemonRestarted = res.status === 0;
+      }
+    } catch {
+      // non-fatal
+    }
+    out(
+      { ok: true, deviceId, daemonRestarted },
+      gOpts.json,
+      daemonRestarted
+        ? `[+] Device paired & background daemon restarted! Check the panel — you should see it online.`
+        : `[+] Device paired successfully! Identity saved to ~/.ragy/device.json (0600).`
+    );
   });
 
 const daemonCmd = program.command('daemon').description('Manage background daemon (ragyd)');

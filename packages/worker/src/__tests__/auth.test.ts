@@ -24,7 +24,12 @@ describe('worker admin auth', () => {
   it('creates and verifies HMAC-SHA256 session tokens', async () => {
     const token = await createSessionToken(baseEnv);
     const user = await verifySessionToken(token, baseEnv);
-    expect(user).toEqual({ email: 'admin@ragy.local', sub: 'admin' });
+    expect(user).toEqual({
+      email: 'admin@ragy.local',
+      sub: 'admin',
+      username: 'admin',
+      role: 'admin',
+    });
 
     const [payloadB64, sigB64] = token.split('.') as [string, string];
     const tampered = `${payloadB64}.${sigB64.startsWith('A') ? 'B' : 'A'}${sigB64.slice(1)}`;

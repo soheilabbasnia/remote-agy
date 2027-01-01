@@ -22,6 +22,8 @@ import {
   TelegramIdSchema,
   FolderNameSchema,
   UiToWorkerMessageSchema,
+  UserPublic,
+  UserRole,
   VmRecord,
   VmRecordSchema,
   WorkerToAgentMessage,
@@ -30,7 +32,9 @@ import {
   sha256Hex,
   toHex,
 } from '@remote-agy/core';
+import { hashPassword, verifyPasswordHash } from './auth.js';
 import type { WorkerEnv } from './env.js';
+import { freestyleDeleteVm } from './freestyle.js';
 import { sendTelegramAlert } from './notify.js';
 import { bucketUsagePct, resolveR2Endpoint, selectBucketForNewProject } from './routing.js';
 import {
@@ -109,7 +113,29 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
         agy_patched INTEGER NOT NULL DEFAULT 0,
         tmux_running INTEGER NOT NULL DEFAULT 0,
         last_backup_at TEXT,
-        device_id TEXT
+        device_id TEXT,
+        owner_user_id TEXT,
+        managed INTEGER NOT NULL DEFAULT 0,
+        is_migration_temp INTEGER NOT NULL DEFAULT 0,
+        delete_after TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        password_salt TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'user',
+        max_vms INTEGER NOT NULL DEFAULT 1,
+        disabled INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS device_token_routes (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        device_id TEXT,
+        created_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS r2_buckets (
@@ -310,6 +336,18 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
         // Column already exists
       }
     }
+    for (const colDef of [
+      'owner_user_id TEXT',
+      'managed INTEGER NOT NULL DEFAULT 0',
+      'is_migration_temp INTEGER NOT NULL DEFAULT 0',
+      'delete_after TEXT',
+    ]) {
+      try {
+        this.sql.exec(`ALTER TABLE vms ADD COLUMN ${colDef}`);
+      } catch {
+        // Column already exists
+      }
+    }
   }
 
   private nowIso(): string {
@@ -389,7 +427,7 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
       const slug = String(r.slug);
       const expiresAt = String(r.expires_at);
       let status = String(r.status) as VmRecord['status'];
-      if (onlineVmSlugs.has(slug) && status === 'offline') {
+      if (onlineVmSlugs.has(slug) && (status === 'offline' || status === 'provisioning')) {
         status = 'online';
       } else if (!onlineVmSlugs.has(slug) && status === 'online') {
         status = 'offline';
@@ -406,12 +444,16 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
         primary: Boolean(r.is_primary),
         createdAt: String(r.created_at),
         expiresAt,
-        backupIntervalMin: (Number(r.backup_interval_min) === 60 ? 60 : 30) as 30 | 60,
+        backupIntervalMin: 360 as unknown as 30 | 60 | 180,
         activeAccount: r.active_account ? String(r.active_account) : undefined,
         agyPatched: Boolean(r.agy_patched),
         tmuxRunning: Boolean(r.tmux_running),
         lastBackupAt: r.last_backup_at ? String(r.last_backup_at) : undefined,
         deviceId: r.device_id ? String(r.device_id) : undefined,
+        ownerUserId: r.owner_user_id ? String(r.owner_user_id) : undefined,
+        managed: Boolean(r.managed),
+        isMigrationTemp: Boolean(r.is_migration_temp),
+        deleteAfter: r.delete_after ? String(r.delete_after) : undefined,
       };
     });
   }
@@ -927,11 +969,23 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
 
     let effectiveJobType = params.jobType;
     let targetDevice: Device | undefined;
+    const hasLiveSocket = (deviceId: string): boolean =>
+      this.ctx.getWebSockets(`device:${deviceId}`).length > 0;
+
+    // Heal any devices stuck as 'online' in SQLite whose WebSocket has already closed
+    for (const d of devices) {
+      if (d.status !== 'offline' && !hasLiveSocket(d.id)) {
+        d.status = 'offline';
+        this.sql.exec("UPDATE devices SET status = 'offline' WHERE id = ?", d.id);
+      }
+    }
+
+    const onlineDevices = devices.filter((d) => d.status !== 'offline');
     if (params.deviceId) {
-      targetDevice = devices.find((d) => d.id === params.deviceId && d.status !== 'offline');
+      targetDevice = onlineDevices.find((d) => d.id === params.deviceId);
     } else if (params.jobType === 'sync_all') {
-      const onlineClient = devices.find((d) => d.role === 'client' && d.status !== 'offline');
-      const onlineVm = devices.find((d) => d.role === 'vm' && d.status !== 'offline');
+      const onlineClient = onlineDevices.find((d) => d.role === 'client');
+      const onlineVm = onlineDevices.find((d) => d.role === 'vm');
       if (onlineClient) {
         targetDevice = onlineClient;
         effectiveJobType = 'push';
@@ -941,19 +995,19 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
       }
     } else if (vmTargeted.has(params.jobType)) {
       targetDevice =
-        devices.find((d) => d.role === 'vm' && d.status !== 'offline' && (!params.targetId || d.vmSlug === params.targetId)) ??
-        devices.find((d) => d.role === 'vm' && d.status !== 'offline');
+        onlineDevices.find((d) => d.role === 'vm' && (!params.targetId || d.vmSlug === params.targetId)) ??
+        onlineDevices.find((d) => d.role === 'vm');
       if (!targetDevice && params.jobType === 'backup_vm') {
-        targetDevice = devices.find((d) => d.role === 'client' && d.status !== 'offline');
+        targetDevice = onlineDevices.find((d) => d.role === 'client');
       }
     } else if (clientTargeted.has(params.jobType)) {
       targetDevice =
-        devices.find((d) => d.role === 'client' && d.status !== 'offline') ??
-        devices.find((d) => d.status !== 'offline');
+        onlineDevices.find((d) => d.role === 'client') ??
+        onlineDevices.find((d) => d.role === 'vm');
     } else {
       targetDevice =
-        devices.find((d) => d.role === 'client' && d.status !== 'offline') ??
-        devices.find((d) => d.status !== 'offline');
+        onlineDevices.find((d) => d.role === 'client') ??
+        onlineDevices[0];
     }
 
     if (!targetDevice) {
@@ -1015,11 +1069,13 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
     });
 
     if (!sent) {
+      this.sql.exec("UPDATE devices SET status = 'offline' WHERE id = ?", targetDevice.id);
       this.sql.exec(
         "UPDATE jobs SET status = 'failed', finished_at = ?, error = 'Failed to deliver job over WebSocket' WHERE id = ?",
         this.nowIso(),
         job.id
       );
+      this.broadcastUi(this.buildStateSnapshot());
       return { ok: false, error: 'Target agent WebSocket is not reachable.' };
     }
 
@@ -1583,12 +1639,54 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
       );
       this.sql.exec('UPDATE pairing_codes SET approved_token = ? WHERE code = ?', plainToken, code);
       this.broadcastUi(this.buildStateSnapshot());
-      return Response.json({ ok: true, deviceId: String(row.device_id) });
+      return Response.json({
+        ok: true,
+        deviceId: String(row.device_id),
+        deviceToken: plainToken,
+        device: {
+          id: String(row.device_id),
+          name: String(row.device_name),
+          role: String(row.role),
+          hostname: String(row.hostname),
+          os: String(row.os),
+          arch: String(row.arch),
+          vmSlug: row.vm_slug ? String(row.vm_slug) : null,
+        },
+      });
+    }
+
+    if (path === '/internal/devices/import' && request.method === 'POST') {
+      const body = (await request.json()) as {
+        token: string;
+        device: { id: string; name: string; role: string; hostname: string; os: string; arch: string; vmSlug?: string | null };
+      };
+      const tokenHash = await sha256Hex(body.token);
+      const now = this.nowIso();
+      this.sql.exec(
+        'INSERT OR REPLACE INTO devices (id, name, role, hostname, os, arch, status, vm_slug, last_seen_at, paired_at, revoked, token_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)',
+        body.device.id,
+        body.device.name,
+        body.device.role,
+        body.device.hostname,
+        body.device.os,
+        body.device.arch,
+        'offline',
+        body.device.vmSlug ?? null,
+        now,
+        now,
+        tokenHash
+      );
+      this.broadcastUi(this.buildStateSnapshot());
+      return Response.json({ ok: true, deviceId: body.device.id });
     }
 
     if (path.startsWith('/internal/devices/') && path.endsWith('/revoke') && request.method === 'POST') {
-      const deviceId = path.split('/')[3]!;
-      this.sql.exec('UPDATE devices SET revoked = 1, status = ? WHERE id = ?', 'offline', deviceId);
+      const deviceId = decodeURIComponent(path.split('/')[3]!);
+      if (!deviceId || deviceId === 'null' || deviceId === 'undefined') {
+        this.sql.exec("DELETE FROM devices WHERE id IS NULL OR id = 'null' OR id = 'undefined' OR id = ''");
+      } else {
+        this.sql.exec('DELETE FROM devices WHERE id = ?', deviceId);
+      }
       for (const ws of this.ctx.getWebSockets(`device:${deviceId}`)) {
         ws.close(4001, 'Device revoked');
       }
@@ -1764,15 +1862,19 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
         primary: isPrimary,
         createdAt: body.createdAt ?? new Date(now).toISOString(),
         expiresAt: body.expiresAt ?? new Date(now + THIRTY_DAYS_MS).toISOString(),
-        backupIntervalMin: body.backupIntervalMin ?? 30,
+        backupIntervalMin: body.backupIntervalMin ?? 360,
         activeAccount: body.activeAccount,
         agyPatched: body.agyPatched ?? false,
         tmuxRunning: body.tmuxRunning ?? false,
         lastBackupAt: body.lastBackupAt,
         deviceId: body.deviceId,
+        ownerUserId: body.ownerUserId,
+        managed: body.managed ?? false,
+        isMigrationTemp: body.isMigrationTemp ?? false,
+        deleteAfter: body.deleteAfter,
       });
       this.sql.exec(
-        'INSERT OR REPLACE INTO vms (id, slug, snapshot, team, status, is_primary, created_at, expires_at, backup_interval_min, active_account, agy_patched, tmux_running, last_backup_at, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT OR REPLACE INTO vms (id, slug, snapshot, team, status, is_primary, created_at, expires_at, backup_interval_min, active_account, agy_patched, tmux_running, last_backup_at, device_id, owner_user_id, managed, is_migration_temp, delete_after) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         vm.id,
         vm.slug,
         vm.snapshot,
@@ -1786,8 +1888,15 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
         vm.agyPatched ? 1 : 0,
         vm.tmuxRunning ? 1 : 0,
         vm.lastBackupAt ?? null,
-        vm.deviceId ?? null
+        vm.deviceId ?? null,
+        vm.ownerUserId ?? null,
+        vm.managed ? 1 : 0,
+        vm.isMigrationTemp ? 1 : 0,
+        vm.deleteAfter ?? null
       );
+      if (vm.deleteAfter) {
+        await this.scheduleNextAlarm();
+      }
       this.broadcastUi(this.buildStateSnapshot());
       return Response.json({ ok: true, vm });
     }
@@ -1797,6 +1906,157 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
       this.sql.exec('DELETE FROM vms WHERE id = ? OR slug = ?', id, id);
       this.broadcastUi(this.buildStateSnapshot());
       return Response.json({ ok: true });
+    }
+
+    if (path.startsWith('/internal/vms/') && path.endsWith('/schedule-delete') && request.method === 'POST') {
+      const id = path.split('/')[3]!;
+      const body = (await request.json()) as { deleteAfter: string; isMigrationTemp?: boolean };
+      this.sql.exec(
+        'UPDATE vms SET delete_after = ?, is_migration_temp = ?, is_primary = 0 WHERE id = ? OR slug = ?',
+        body.deleteAfter,
+        body.isMigrationTemp === false ? 0 : 1,
+        id,
+        id
+      );
+      await this.scheduleNextAlarm();
+      this.broadcastUi(this.buildStateSnapshot());
+      return Response.json({ ok: true });
+    }
+
+    // ---- Central Multi-Tenant Registry endpoints (called on __registry__ DO) ----
+    if (path === '/internal/registry/bootstrap-admin' && request.method === 'POST') {
+      const body = (await request.json()) as { username?: string; password?: string };
+      const countRow = this.sql.exec('SELECT COUNT(*) AS cnt FROM users').toArray()[0];
+      const count = Number(countRow?.cnt ?? 0);
+      if (count === 0 && body.password) {
+        const username = (body.username || 'admin').trim().toLowerCase();
+        const { hash, salt } = await hashPassword(body.password);
+        const nowIso = this.nowIso();
+        this.sql.exec(
+          'INSERT INTO users (id, username, password_hash, password_salt, role, max_vms, disabled, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)',
+          'admin',
+          username,
+          hash,
+          salt,
+          'admin',
+          1,
+          nowIso
+        );
+      }
+      return Response.json({ ok: true });
+    }
+
+    if (path === '/internal/registry/users' && request.method === 'GET') {
+      const rows = this.sql.exec('SELECT id, username, role, max_vms, disabled, created_at FROM users ORDER BY created_at ASC').toArray();
+      const users: UserPublic[] = rows.map((r) => ({
+        id: String(r.id),
+        username: String(r.username),
+        role: (String(r.role) === 'admin' ? 'admin' : 'user') as UserRole,
+        maxVms: Number(r.max_vms ?? 1),
+        disabled: Boolean(r.disabled),
+        createdAt: String(r.created_at),
+      }));
+      return Response.json({ users });
+    }
+
+    if (path === '/internal/registry/users' && request.method === 'POST') {
+      const body = (await request.json()) as {
+        username: string;
+        password: string;
+        role?: UserRole;
+        maxVms?: number;
+      };
+      const username = body.username.trim().toLowerCase();
+      const existing = this.sql.exec('SELECT id FROM users WHERE lower(username) = ?', username).toArray()[0];
+      if (existing) {
+        return Response.json({ error: 'Username already exists' }, { status: 409 });
+      }
+      const { hash, salt } = await hashPassword(body.password);
+      const id = this.newId('usr');
+      const role: UserRole = body.role === 'admin' ? 'admin' : 'user';
+      const maxVms = Math.max(1, Math.min(10, Number(body.maxVms ?? 1)));
+      const createdAt = this.nowIso();
+      this.sql.exec(
+        'INSERT INTO users (id, username, password_hash, password_salt, role, max_vms, disabled, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)',
+        id,
+        username,
+        hash,
+        salt,
+        role,
+        maxVms,
+        createdAt
+      );
+      const user: UserPublic = { id, username, role, maxVms, disabled: false, createdAt };
+      return Response.json({ ok: true, user });
+    }
+
+    if (path.startsWith('/internal/registry/users/') && request.method === 'DELETE') {
+      const id = path.split('/')[4]!;
+      if (id === 'admin') {
+        return Response.json({ error: 'Cannot delete primary admin user' }, { status: 400 });
+      }
+      this.sql.exec('DELETE FROM users WHERE id = ?', id);
+      this.sql.exec('DELETE FROM device_token_routes WHERE user_id = ?', id);
+      return Response.json({ ok: true });
+    }
+
+    if (path.startsWith('/internal/registry/users/') && path.endsWith('/reset-password') && request.method === 'POST') {
+      const id = path.split('/')[4]!;
+      const body = (await request.json()) as { password: string };
+      const { hash, salt } = await hashPassword(body.password);
+      this.sql.exec('UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?', hash, salt, id);
+      return Response.json({ ok: true });
+    }
+
+    if (path === '/internal/registry/verify-login' && request.method === 'POST') {
+      const body = (await request.json()) as { username?: string; password?: string };
+      const username = (body.username ?? '').trim().toLowerCase();
+      const password = body.password ?? '';
+      if (!username || !password) {
+        return Response.json({ user: null });
+      }
+      const row = this.sql
+        .exec('SELECT * FROM users WHERE lower(username) = ?', username)
+        .toArray()[0];
+      if (!row || Boolean(row.disabled)) {
+        return Response.json({ user: null });
+      }
+      const ok = await verifyPasswordHash(password, String(row.password_hash), String(row.password_salt));
+      if (!ok) {
+        return Response.json({ user: null });
+      }
+      const user: UserPublic = {
+        id: String(row.id),
+        username: String(row.username),
+        role: (String(row.role) === 'admin' ? 'admin' : 'user') as UserRole,
+        maxVms: Number(row.max_vms ?? 1),
+        disabled: Boolean(row.disabled),
+        createdAt: String(row.created_at),
+      };
+      return Response.json({ user });
+    }
+
+    if (path === '/internal/registry/device-route' && request.method === 'POST') {
+      const body = (await request.json()) as { token: string; userId: string; deviceId?: string };
+      const tokenHash = await sha256Hex(body.token);
+      this.sql.exec(
+        'INSERT OR REPLACE INTO device_token_routes (token_hash, user_id, device_id, created_at) VALUES (?, ?, ?, ?)',
+        tokenHash,
+        body.userId,
+        body.deviceId ?? null,
+        this.nowIso()
+      );
+      return Response.json({ ok: true });
+    }
+
+    if (path === '/internal/registry/device-route/resolve' && request.method === 'POST') {
+      const body = (await request.json()) as { token: string };
+      const tokenHash = await sha256Hex(body.token);
+      const row = this.sql
+        .exec('SELECT user_id, device_id FROM device_token_routes WHERE token_hash = ?', tokenHash)
+        .toArray()[0];
+      if (!row) return Response.json({ userId: null, deviceId: null });
+      return Response.json({ userId: String(row.user_id), deviceId: row.device_id ? String(row.device_id) : null });
     }
 
     if (path === '/internal/settings' && request.method === 'GET') {
@@ -1842,6 +2102,9 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
         arch: string;
         vmSlug?: string;
       };
+      if (!body.deviceId || body.deviceId === 'null' || !body.deviceName) {
+        return Response.json({ error: 'deviceId and deviceName are required' }, { status: 400 });
+      }
       const plainToken = `ragy_${toHex(randomBytes(24))}`;
       const tokenHash = await sha256Hex(plainToken);
       const now = this.nowIso();
@@ -2680,6 +2943,26 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
     await this.ctx.storage.setAlarm(nextFlush);
   }
 
+  private async scheduleNextAlarm(): Promise<void> {
+    const candidates: number[] = [];
+    const nextTel = this.sql
+      .exec('SELECT MIN(flush_at) AS next_flush FROM telegram_reply_batches')
+      .toArray()[0];
+    if (nextTel?.next_flush !== null && nextTel?.next_flush !== undefined) {
+      candidates.push(Number(nextTel.next_flush));
+    }
+    const vmRows = this.sql
+      .exec('SELECT delete_after FROM vms WHERE delete_after IS NOT NULL')
+      .toArray();
+    for (const r of vmRows) {
+      const ts = Date.parse(String(r.delete_after));
+      if (Number.isFinite(ts)) candidates.push(ts);
+    }
+    if (candidates.length > 0) {
+      await this.ctx.storage.setAlarm(Math.min(...candidates));
+    }
+  }
+
   override async alarm(): Promise<void> {
     const now = Date.now();
     const due = this.sql
@@ -2700,11 +2983,35 @@ export class ControlPlaneDO extends DurableObject<WorkerEnv> {
       }
     }
 
-    const nextRow = this.sql
-      .exec('SELECT MIN(flush_at) AS next_flush FROM telegram_reply_batches')
-      .toArray()[0];
-    if (nextRow?.next_flush !== null && nextRow?.next_flush !== undefined) {
-      await this.ctx.storage.setAlarm(Number(nextRow.next_flush));
+    // Auto-delete old migration VMs once their 24h delete_after deadline passes
+    const expiredVms = this.sql
+      .exec('SELECT id, slug, delete_after, managed FROM vms WHERE delete_after IS NOT NULL')
+      .toArray()
+      .filter((r) => {
+        const ts = Date.parse(String(r.delete_after));
+        return Number.isFinite(ts) && ts <= now + 1000;
+      });
+
+    if (expiredVms.length > 0) {
+      for (const vm of expiredVms) {
+        const slug = String(vm.slug);
+        if (Boolean(vm.managed) && this.env.FREESTYLE_API_KEY) {
+          await freestyleDeleteVm(this.env, slug).catch(() => null);
+        }
+        this.sql.exec('DELETE FROM vms WHERE id = ?', String(vm.id));
+        this.sql.exec(
+          'INSERT INTO alerts (id, kind, title, detail, action_url, created_at, dismissed) VALUES (?, ?, ?, ?, ?, ?, 0)',
+          this.newId('alt'),
+          'info',
+          'Migration VM cleaned up',
+          `Previous VM '${slug}' was automatically deleted after the 24-hour migration window.`,
+          null,
+          this.nowIso()
+        );
+      }
+      this.broadcastUi(this.buildStateSnapshot());
     }
+
+    await this.scheduleNextAlarm();
   }
 }

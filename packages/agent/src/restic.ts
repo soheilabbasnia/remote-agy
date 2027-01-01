@@ -127,6 +127,14 @@ export async function resticRestore(params: {
   onLine?: (stream: 'stdout' | 'stderr' | 'system', line: string) => void;
 }): Promise<void> {
   const env = buildResticEnv(params.bucket, params.resticPassword, params.subpath ?? '');
+  const check = await resticRepoExists(env, params.signal);
+  if (!check.exists) {
+    params.onLine?.(
+      'system',
+      '[restic] No backup repository found yet in this bucket — skipping initial restore.'
+    );
+    return;
+  }
   const snap = params.snapshotId || 'latest';
   const args: string[] = ['restore', snap, '--target', params.targetDir];
   if (snap === 'latest' && params.tags && params.tags.length > 0) {

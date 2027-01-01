@@ -113,7 +113,31 @@ npm install
 echo "[*] Building remote-agy packages..."
 npm run build
 
-# 5. Ensure ~/.local/bin is in PATH for this session and shell rc
+# 5. Link `ragy` into a directory already on PATH so it works in THIS terminal immediately
+echo ""
+echo "[*] Linking \`ragy\` CLI globally..."
+LINKED_GLOBAL=0
+if npm link --workspace=@remote-agy/agent >/dev/null 2>&1; then
+  LINKED_GLOBAL=1
+  echo "[+] \`ragy\` linked via npm global bin (ready in this terminal)."
+else
+  # Fallback: symlink into a writable dir already on PATH
+  for candidate in /opt/homebrew/bin /usr/local/bin "$HOME/.local/bin"; do
+    if [[ -d "$candidate" && -w "$candidate" ]]; then
+      ln -sf "$SCRIPT_DIR/packages/agent/dist/cli.js" "$candidate/ragy"
+      ln -sf "$SCRIPT_DIR/packages/agent/dist/cli.js" "$candidate/remote-agy"
+      chmod +x "$SCRIPT_DIR/packages/agent/dist/cli.js" 2>/dev/null || true
+      echo "[+] \`ragy\` linked into $candidate"
+      if [[ ":$PATH:" == *":$candidate:"* ]]; then
+        LINKED_GLOBAL=1
+      fi
+      break
+    fi
+  done
+fi
+
+hash -r 2>/dev/null || true
+
 export PATH="$HOME/.local/bin:$PATH"
 if [[ "$OS" == "Darwin" ]] || [[ "${SHELL:-}" == *"zsh" ]]; then
   RC_FILE="$HOME/.zshrc"
@@ -121,10 +145,11 @@ else
   RC_FILE="$HOME/.bashrc"
 fi
 
-if [[ ! -f "$RC_FILE" ]] || ! grep -q '\.local/bin' "$RC_FILE" 2>/dev/null; then
-  echo ""
-  echo "[*] Adding ~/.local/bin to $RC_FILE so \`ragy\` is available in new terminals..."
-  printf '\n# remote-agy CLI\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$RC_FILE"
+if [[ "$LINKED_GLOBAL" -eq 0 ]]; then
+  if [[ ! -f "$RC_FILE" ]] || ! grep -q '\.local/bin' "$RC_FILE" 2>/dev/null; then
+    echo "[*] Adding ~/.local/bin to $RC_FILE so \`ragy\` is available in new terminals..."
+    printf '\n# remote-agy CLI\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$RC_FILE"
+  fi
 fi
 
 # 6. Choose setup mode
@@ -157,10 +182,26 @@ echo ""
 echo "[*] Verifying installation with \`ragy doctor\`..."
 node "$CLI_JS" doctor || true
 
+# Print static Worker URL if configured and offer to open it in the browser
+WORKER_URL="$(node -e "try{const c=JSON.parse(require('fs').readFileSync(require('os').homedir()+'/.ragy/config.json','utf8'));console.log(c.workerUrl||'');}catch{}" 2>/dev/null || true)"
+
 echo ""
 echo "======================================================================"
 echo "  Installation complete!"
-echo "  Run: source $RC_FILE"
-echo "  Then verify with: ragy doctor && ragy daemon status"
+if [[ -n "$WORKER_URL" ]]; then
+  echo "  Panel URL : $WORKER_URL"
+  echo "  Opening panel in your browser..."
+  if [[ "$OS" == "Darwin" ]] && command -v open >/dev/null 2>&1; then
+    open "$WORKER_URL" 2>/dev/null || true
+  elif command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$WORKER_URL" 2>/dev/null || true
+  fi
+fi
+if command -v ragy >/dev/null 2>&1; then
+  echo "  \`ragy\` is ready to use in this terminal right now."
+else
+  echo "  Run: source $RC_FILE"
+fi
+echo "  Next: sign in with your username & password to launch the Setup Wizard."
 echo "======================================================================"
 echo ""

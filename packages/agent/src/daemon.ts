@@ -188,7 +188,7 @@ export class RagyDaemon {
         os: os.platform(),
         arch: os.arch(),
         activeAccount,
-        version: '0.13.0',
+        version: '0.14.0',
       });
 
       if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
@@ -973,6 +973,22 @@ export class RagyDaemon {
                   message: `Backup failed on VM '${slug}' (exit ${res.exitCode}).`,
                   remediation: 'Verify VM is running and `ragy` is installed in ~/.local/bin/ragy.',
                 });
+              }
+            }
+            // Automatically refresh storage usage & snapshot list after every backup
+            if (buckets.length > 0) {
+              try {
+                onLine('system', '[storage] Updating bucket usage & snapshot list after backup...');
+                const usage: Array<{ bucketId: string; usedBytes: number }> = [];
+                for (const b of buckets) {
+                  const usedBytes = await resticBucketRawStats(b, resticPass);
+                  usage.push({ bucketId: b.id, usedBytes });
+                  onLine('system', `[storage] ${b.label}: ${(usedBytes / 1024 ** 3).toFixed(2)} GB / ${b.quotaLimitGB} GB`);
+                }
+                const snaps = await resticListSnapshots(getPrimaryBucket(), resticPass);
+                this.sendWs({ type: 'state:report', bucketUsage: usage, snapshots: snaps });
+              } catch (err) {
+                onLine('stderr', `[storage] Post-backup stats update skipped: ${err instanceof Error ? err.message : String(err)}`);
               }
             }
             break;

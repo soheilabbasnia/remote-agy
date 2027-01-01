@@ -9,6 +9,7 @@ import type {
   R2BucketPublic,
   VmRecord,
 } from '@remote-agy/core';
+import { AgyAccountConnector } from './AgyAccountConnector.js';
 import { StatusDot } from './MonochromeIcons.js';
 
 interface VmsAccountsViewProps {
@@ -17,7 +18,7 @@ interface VmsAccountsViewProps {
   githubAccounts: GitHubAccountPublic[];
   buckets: R2BucketPublic[];
   devices: Device[];
-  onSaveVm: (vm: { slug: string; snapshot?: string; backupIntervalMin?: 30 | 60; primary?: boolean }) => Promise<unknown>;
+  onSaveVm: (vm: { slug: string; snapshot?: string; backupIntervalMin?: 30 | 60 | 180; primary?: boolean }) => Promise<unknown>;
   onDeleteVm: (id: string) => Promise<unknown>;
   onAddBucket: (input: R2BucketInput) => Promise<unknown>;
   onDeleteBucket: (id: string) => Promise<unknown>;
@@ -71,10 +72,10 @@ export function VmsAccountsView({
 
   // Account form
   const [newAccountName, setNewAccountName] = useState('');
-  const [copiedCmd, setCopiedCmd] = useState<'vm' | 'agy' | null>(null);
+  const [copiedCmd, setCopiedCmd] = useState<'vm' | 'agy' | 'pair' | null>(null);
   const activeVmSlug = (vms.find((v) => v.primary) ?? vms[0])?.slug || 'agy-vm';
 
-  const copyCommand = (kind: 'vm' | 'agy', cmd: string) => {
+  const copyCommand = (kind: 'vm' | 'agy' | 'pair', cmd: string) => {
     void navigator.clipboard?.writeText(cmd);
     setCopiedCmd(kind);
     window.setTimeout(() => {
@@ -84,6 +85,7 @@ export function VmsAccountsView({
 
   // Storage Bucket form (Backblaze B2 / S3)
   const [showAddBucket, setShowAddBucket] = useState(false);
+  const [showConnectAccount, setShowConnectAccount] = useState(false);
   const [bLabel, setBLabel] = useState('');
   const [bEndpoint, setBEndpoint] = useState('');
   const [bBucketName, setBBucketName] = useState('');
@@ -162,16 +164,20 @@ export function VmsAccountsView({
   const handleAddVm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!vmSlug.trim()) return;
-    await onSaveVm({ slug: vmSlug.trim(), backupIntervalMin: 30 });
+    await onSaveVm({ slug: vmSlug.trim(), backupIntervalMin: 180 });
     setVmSlug('');
   };
 
   const handleAddBucket = async (e: React.FormEvent) => {
     e.preventDefault();
+    const rawEndpoint = bEndpoint.trim().replace(/\/+$/, '');
+    const normalizedEndpoint = /^https?:\/\//i.test(rawEndpoint)
+      ? rawEndpoint
+      : `https://${rawEndpoint}`;
     await onAddBucket({
       label: bLabel.trim(),
       accountId: 's3',
-      endpoint: bEndpoint.trim(),
+      endpoint: normalizedEndpoint,
       bucketName: bBucketName.trim(),
       accessKeyId: bAccessKey.trim(),
       secretAccessKey: bSecretKey.trim(),
@@ -209,12 +215,13 @@ export function VmsAccountsView({
 
   return (
     <div className="space-y-6">
+      {/* Row 1: VMs only */}
       {/* 1. Freestyle VMs */}
       <section
-        className="p-5 rounded border space-y-3"
+        className="p-5 rounded-lg border flex flex-col gap-3.5 h-full"
         style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
       >
-        <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+        <h2 className="text-xs font-mono uppercase tracking-wider font-semibold" style={{ color: 'var(--text-muted)' }}>
           Freestyle Cloud VMs
         </h2>
 
@@ -336,112 +343,68 @@ export function VmsAccountsView({
         </div>
       </section>
 
-      {/* 2. Antigravity Pro Accounts */}
-      <section
-        className="p-5 rounded border space-y-3"
-        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-            Antigravity Pro Accounts
+      {/* Row 2: Clients & Backblaze side by side (equal height) */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
+        <section
+          className="p-5 rounded-lg border flex flex-col gap-3.5 h-full"
+          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+        >
+          <h2 className="text-xs font-mono uppercase tracking-wider font-semibold" style={{ color: 'var(--text-muted)' }}>
+            Paired Clients / Devices
           </h2>
-          <div className="flex items-center gap-2">
-            <input
-              value={newAccountName}
-              onChange={(e) => setNewAccountName(e.target.value)}
-              placeholder="profile-name (e.g. pro2)"
-              className="px-3 py-1.5 text-sm font-mono rounded border"
-              style={{
-                backgroundColor: 'var(--bg-canvas)',
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--text-primary)',
-              }}
-            />
+          <div className="p-2.5 rounded border font-mono text-[11px] break-all" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}>
+          <div className="flex items-center justify-between gap-2">
+            <code className="truncate" style={{ color: 'var(--text-primary)' }}>ragy pair --worker {typeof window !== 'undefined' ? window.location.origin : ''}</code>
             <button
               type="button"
-              onClick={() => onDispatchJob('account_save', undefined, { name: newAccountName || 'default' })}
-              className="px-3 py-1.5 text-sm font-mono rounded border"
-              style={{ backgroundColor: 'var(--btn-sec-bg)', borderColor: 'var(--btn-sec-border)', color: 'var(--btn-sec-text)' }}
+              onClick={() => copyCommand('pair', `ragy pair --worker ${typeof window !== 'undefined' ? window.location.origin : ''}`)}
+              className="shrink-0 px-2 py-1 text-[11px] font-mono rounded border"
+              style={{ backgroundColor: 'var(--btn-sec-bg)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
             >
-              Save Current
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                copyCommand(
-                  'vm',
-                  `npx freestyle vm exec ${activeVmSlug} -- bash -lc "rm -f ~/.gemini/antigravity-cli/antigravity-oauth-token ~/.config/antigravity/credential-user-scope ~/.gemini/oauth_creds.json ~/.gemini/google_accounts.json ~/.gemini/antigravity*/auth.json ~/.gemini/antigravity*/oauth_creds.json ~/.config/antigravity/*.json" && npx freestyle vm ssh ${activeVmSlug}`
-                )
-              }
-              className="px-3 py-1.5 text-sm font-mono rounded border"
-              style={{ backgroundColor: 'var(--btn-sec-bg)', borderColor: 'var(--btn-sec-border)', color: 'var(--btn-sec-text)' }}
-            >
-              {copiedCmd === 'vm' ? 'Copied!' : 'Copy VM Login'}
-            </button>
-            <button
-              type="button"
-              onClick={() => copyCommand('agy', '~/.local/bin/agy')}
-              className="px-3 py-1.5 text-sm font-mono rounded border"
-              style={{ backgroundColor: 'var(--btn-sec-bg)', borderColor: 'var(--btn-sec-border)', color: 'var(--btn-sec-text)' }}
-            >
-              {copiedCmd === 'agy' ? 'Copied!' : 'Copy agy Login'}
+              {copiedCmd === 'pair' ? 'Copied!' : 'Copy'}
             </button>
           </div>
         </div>
-
-        <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-          {accounts.length === 0 ? (
-            <div className="text-sm py-2" style={{ color: 'var(--text-muted)' }}>
-              No saved Antigravity profiles yet.
-            </div>
-          ) : (
-            accounts.map((acc) => (
-              <div key={acc.name} className="py-2 flex items-center justify-between text-sm">
-                <div className="flex items-center gap-2">
-                  <StatusDot state={acc.active ? 'online' : 'offline'} />
-                  <span className="font-mono font-medium">{acc.name}</span>
-                  {acc.active && (
-                    <span className="text-[10px] font-mono px-1 border rounded" style={{ borderColor: 'var(--border-active)' }}>
-                      ACTIVE
-                    </span>
-                  )}
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => onDispatchJob('account_switch', acc.name, { name: acc.name })}
-                    className="px-3 py-1.5 text-sm font-mono rounded border"
-                    style={{ backgroundColor: 'var(--btn-sec-bg)', borderColor: 'var(--btn-sec-border)', color: 'var(--btn-sec-text)' }}
-                  >
-                    Switch
-                  </button>
-                  <button
-                    type="button"
-                    title={`Delete profile ${acc.name}`}
-                    onClick={() => {
-                      if (window.confirm(`Delete Antigravity profile '${acc.name}'?`)) {
-                        void onDeleteAccount(acc.name);
-                      }
-                    }}
-                    className="px-2.5 py-1.5 text-sm font-mono rounded border"
-                    style={{ backgroundColor: 'var(--btn-sec-bg)', borderColor: 'var(--btn-sec-border)', color: 'var(--text-muted)' }}
-                  >
-                    ×
-                  </button>
-                </div>
+        <form onSubmit={handlePair} className="flex items-center gap-2">
+            <input
+              required
+              maxLength={6}
+              value={pairCode}
+              onChange={(e) => setPairCode(e.target.value)}
+              placeholder="Enter 6-digit pairing code"
+              className="px-3.5 py-2 text-sm font-mono rounded border flex-1"
+              style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+            />
+            <button type="submit" className="px-3.5 py-2 text-sm font-medium rounded" style={{ backgroundColor: 'var(--cta-bg)', color: 'var(--cta-text)' }}>
+              Pair
+            </button>
+          </form>
+          {pairMsg && <div className="text-sm font-mono">{pairMsg}</div>}
+          <div className="space-y-2">
+            {devices.map((d) => (
+              <div key={d.id} className="p-3 rounded border flex items-center justify-between gap-2 text-sm" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+                <span className="inline-flex items-center gap-2 font-mono truncate min-w-0">
+                  <StatusDot state={d.status === 'online' ? 'online' : 'offline'} />
+                  <span className="truncate">{d.name} ({d.role})</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void onRevokeDevice(d.id)}
+                  className="px-2 py-0.5 text-sm font-mono rounded border"
+                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                >
+                  Revoke
+                </button>
               </div>
-            ))
-          )}
-        </div>
-      </section>
-
-      {/* 3. Multi-Account Storage Pool (Backblaze B2 / S3) */}
-      <section
-        className="p-5 rounded border space-y-3"
+            ))}
+          </div>
+        </section>
+        <section
+        className="p-5 rounded-lg border flex flex-col gap-3.5 h-full"
         style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+          <h2 className="text-xs font-mono uppercase tracking-wider font-semibold" style={{ color: 'var(--text-muted)' }}>
             Backblaze B2 / S3 Storage Pool ({buckets.length})
           </h2>
           <div className="flex flex-wrap items-center gap-2">
@@ -460,14 +423,14 @@ export function VmsAccountsView({
         </div>
 
         {showAddBucket && (
-          <form onSubmit={handleAddBucket} className="p-4 rounded border grid grid-cols-1 sm:grid-cols-2 gap-2.5" style={{ borderColor: 'var(--border-active)', backgroundColor: 'var(--bg-elevated)' }}>
-            <input required value={bLabel} onChange={(e) => setBLabel(e.target.value)} placeholder="Label (e.g. Backblaze Primary)" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
-            <input required value={bBucketName} onChange={(e) => setBBucketName(e.target.value)} placeholder="Bucket Name" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
-            <input required type="url" value={bEndpoint} onChange={(e) => setBEndpoint(e.target.value)} placeholder="S3 Endpoint URL (e.g. https://s3.us-west-004.backblazeb2.com)" className="px-3.5 py-2 text-sm font-mono rounded border sm:col-span-2" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
-            <input required type="number" step="0.5" value={bQuota} onChange={(e) => setBQuota(Number(e.target.value))} placeholder="Quota GB (9.5)" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
+          <form onSubmit={handleAddBucket} autoComplete="off" className="p-4 rounded border grid grid-cols-1 sm:grid-cols-2 gap-2.5" style={{ borderColor: 'var(--border-active)', backgroundColor: 'var(--bg-elevated)' }}>
+            <input required name="b2_pool_label" autoComplete="off" data-lpignore="true" data-1p-ignore="true" value={bLabel} onChange={(e) => setBLabel(e.target.value)} placeholder="Label (e.g. Backblaze Primary)" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
+            <input required name="b2_pool_bucket" autoComplete="off" data-lpignore="true" data-1p-ignore="true" value={bBucketName} onChange={(e) => setBBucketName(e.target.value)} placeholder="Bucket Name" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
+            <input required type="text" name="b2_pool_endpoint" autoComplete="off" data-lpignore="true" data-1p-ignore="true" value={bEndpoint} onChange={(e) => setBEndpoint(e.target.value)} placeholder="S3 Endpoint (e.g. s3.us-east-005.backblazeb2.com)" className="px-3.5 py-2 text-sm font-mono rounded border sm:col-span-2" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
+            <input required type="number" step="0.5" name="b2_pool_quota" autoComplete="off" value={bQuota} onChange={(e) => setBQuota(Number(e.target.value))} placeholder="Quota GB (9.5)" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
             <div />
-            <input required value={bAccessKey} onChange={(e) => setBAccessKey(e.target.value)} placeholder="Key ID (Access Key)" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
-            <input required type="password" value={bSecretKey} onChange={(e) => setBSecretKey(e.target.value)} placeholder="Application Key (Secret Key)" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
+            <input required name="b2_pool_key_id" autoComplete="off" spellCheck={false} data-lpignore="true" data-1p-ignore="true" value={bAccessKey} onChange={(e) => setBAccessKey(e.target.value)} placeholder="Key ID (Access Key)" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
+            <input required type="password" name="b2_pool_secret" autoComplete="new-password" spellCheck={false} data-lpignore="true" data-1p-ignore="true" value={bSecretKey} onChange={(e) => setBSecretKey(e.target.value)} placeholder="Application Key (Secret Key)" className="px-3.5 py-2 text-sm font-mono rounded border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
             <div className="sm:col-span-2 flex justify-end">
               <button type="submit" className="px-3.5 py-2 text-sm font-medium rounded" style={{ backgroundColor: 'var(--cta-bg)', color: 'var(--cta-text)' }}>
                 Save Encrypted Bucket
@@ -516,15 +479,100 @@ export function VmsAccountsView({
           ))}
         </div>
       </section>
+      </div>
 
-      {/* 4. Security, Pairing & Telegram Alerts */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      {/* Row 3: Antigravity Accounts & GitHub Accounts side by side (equal height) */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
+        <section
+        className="p-5 rounded-lg border flex flex-col gap-3.5 h-full"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-xs font-mono uppercase tracking-wider font-semibold" style={{ color: 'var(--text-muted)' }}>
+            Antigravity Accounts
+          </h2>
+          <button
+            type="button"
+            onClick={() => setShowConnectAccount((v) => !v)}
+            className="px-3 py-1.5 text-sm font-medium rounded"
+            style={{
+              backgroundColor: 'var(--cta-bg)',
+              color: 'var(--cta-text)',
+            }}
+          >
+            {showConnectAccount ? 'Hide Form' : '+ Connect Account'}
+          </button>
+        </div>
+
+        {showConnectAccount && (
+          <div
+            className="p-4 rounded border"
+            style={{ borderColor: 'var(--border-active)', backgroundColor: 'var(--bg-elevated)' }}
+          >
+            <AgyAccountConnector
+              vmSlug={activeVmSlug}
+              onConnected={() => {
+                setShowConnectAccount(false);
+              }}
+            />
+          </div>
+        )}
+
+        <div className="space-y-2">
+          {accounts.length === 0 ? (
+            <div className="text-sm py-2" style={{ color: 'var(--text-muted)' }}>
+              No saved Antigravity profiles yet.
+            </div>
+          ) : (
+            accounts.map((acc) => (
+              <div
+                key={acc.name}
+                className="p-3 rounded border flex items-center justify-between gap-2 text-sm"
+                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div className="flex items-center gap-2">
+                  <StatusDot state={acc.active ? 'online' : 'offline'} />
+                  <span className="font-mono font-medium">{acc.name}</span>
+                  {acc.active && (
+                    <span className="text-[10px] font-mono px-1 border rounded" style={{ borderColor: 'var(--border-active)' }}>
+                      ACTIVE
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onDispatchJob('account_switch', acc.name, { name: acc.name })}
+                    className="px-3 py-1.5 text-sm font-mono rounded border"
+                    style={{ backgroundColor: 'var(--btn-sec-bg)', borderColor: 'var(--btn-sec-border)', color: 'var(--btn-sec-text)' }}
+                  >
+                    Switch
+                  </button>
+                  <button
+                    type="button"
+                    title={`Delete profile ${acc.name}`}
+                    onClick={() => {
+                      if (window.confirm(`Delete Antigravity profile '${acc.name}'?`)) {
+                        void onDeleteAccount(acc.name);
+                      }
+                    }}
+                    className="px-2.5 py-1.5 text-sm font-mono rounded border"
+                    style={{ backgroundColor: 'var(--btn-sec-bg)', borderColor: 'var(--btn-sec-border)', color: 'var(--text-muted)' }}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </section>
         <section
           className="p-5 rounded border space-y-3"
           style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+            <h2 className="text-xs font-mono uppercase tracking-wider font-semibold" style={{ color: 'var(--text-muted)' }}>
               GitHub Accounts ({githubAccounts.length || (ghConfigured ? 1 : 0)})
             </h2>
             <button
@@ -728,76 +776,6 @@ export function VmsAccountsView({
               </div>
             </form>
           )}
-        </section>
-
-        <section
-          className="p-5 rounded border space-y-3"
-          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
-        >
-          <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-            Paired Devices
-          </h2>
-          <form onSubmit={handlePair} className="flex items-center gap-2">
-            <input
-              required
-              maxLength={6}
-              value={pairCode}
-              onChange={(e) => setPairCode(e.target.value)}
-              placeholder="6-digit code from `ragy pair`"
-              className="px-3.5 py-2 text-sm font-mono rounded border flex-1"
-              style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
-            />
-            <button type="submit" className="px-3.5 py-2 text-sm font-medium rounded" style={{ backgroundColor: 'var(--cta-bg)', color: 'var(--cta-text)' }}>
-              Pair
-            </button>
-          </form>
-          {pairMsg && <div className="text-sm font-mono">{pairMsg}</div>}
-          <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-            {devices.map((d) => (
-              <div key={d.id} className="py-2 flex items-center justify-between text-sm">
-                <span className="font-mono truncate">{d.name} ({d.role})</span>
-                <button
-                  type="button"
-                  onClick={() => void onRevokeDevice(d.id)}
-                  className="px-2 py-0.5 text-sm font-mono rounded border"
-                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-                >
-                  Revoke
-                </button>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        <section
-          className="p-5 rounded border space-y-3 md:col-span-2"
-          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
-        >
-          <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-            Notifications & Guards
-          </h2>
-          <form onSubmit={handleSaveSettings} className="space-y-2">
-            <input
-              value={settings.telegramBotToken || ''}
-              onChange={(e) => setSettings({ ...settings, telegramBotToken: e.target.value })}
-              placeholder="Telegram Bot Token (optional)"
-              className="w-full px-3.5 py-2 text-sm font-mono rounded border"
-              style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
-            />
-            <input
-              value={settings.telegramChatId || ''}
-              onChange={(e) => setSettings({ ...settings, telegramChatId: e.target.value })}
-              placeholder="Telegram Chat ID (optional)"
-              className="w-full px-3.5 py-2 text-sm font-mono rounded border"
-              style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
-            />
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-mono" style={{ color: 'var(--text-secondary)' }}>{settingsMsg}</span>
-              <button type="submit" className="px-3.5 py-2 text-sm font-medium rounded" style={{ backgroundColor: 'var(--cta-bg)', color: 'var(--cta-text)' }}>
-                Save Settings
-              </button>
-            </div>
-          </form>
         </section>
       </div>
     </div>

@@ -1,4 +1,4 @@
-name = "remote-agy-control-plane"
+name = "ragy"
 main = "src/index.ts"
 compatibility_date = "2024-12-01"
 compatibility_flags = ["nodejs_compat"]
@@ -23,7 +23,9 @@ new_sqlite_classes = ["ControlPlaneDO"]
 DEV_AUTH_BYPASS = "false"
 
 # Secrets to configure via `wrangler secret put`:
-# - ENCRYPTION_KEY (32+ char random passphrase for encrypting R2 & vault credentials at rest)
-# - ADMIN_PASSWORD (built-in admin password for Web UI login; auto-configured by `ragy setup`)
+# - ENCRYPTION_KEY (32+ char random passphrase for encrypting R2/Backblaze & vault credentials at rest)
+# - ADMIN_USERNAME (optional, defaults to "admin")
+# - ADMIN_PASSWORD (initial admin password for Web UI login)
+# - FREESTYLE_API_KEY (server-side Freestyle API key; never stored on user machines)
 # - CF_ACCESS_TEAM_DOMAIN (optional, e.g., https://your-team.cloudflareaccess.com)
 # - CF_ACCESS_AUD (optional, Cloudflare Access Application Audience tag)

@@ -262,7 +262,7 @@ export function useControlPlane(enabled = true) {
     approvePair: (code: string) =>
       apiFetch('/api/pair/approve', { method: 'POST', body: JSON.stringify({ code }) }),
     revokeDevice: (id: string) => apiFetch(`/api/devices/${id}/revoke`, { method: 'POST' }),
-    saveVm: (vm: { slug: string; snapshot?: string; backupIntervalMin?: 30 | 60; primary?: boolean }) =>
+    saveVm: (vm: { slug: string; snapshot?: string; backupIntervalMin?: 30 | 60 | 180; primary?: boolean }) =>
       apiFetch('/api/vms', { method: 'POST', body: JSON.stringify(vm) }),
     deleteVm: (id: string) => apiFetch('/api/vms/' + id, { method: 'DELETE' }),
     dismissAlert: (id: string) => apiFetch(`/api/alerts/${id}/dismiss`, { method: 'POST' }),

@@ -522,6 +522,21 @@ export function ProjectsView({
                           <span style={{ color: 'var(--text-secondary)' }}>[{ent.envFiles.join(', ')}]</span>
                         )}
                         <span style={{ color: 'var(--text-muted)' }}>{ent.isGit ? '[GIT]' : '[DIR]'}</span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onBrowseFs(activeBrowseDevice.id, ent.path);
+                          }}
+                          className="px-2 py-0.5 text-[11px] font-mono rounded border"
+                          style={{
+                            backgroundColor: 'var(--btn-sec-bg)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          Open →
+                        </button>
                       </div>
                     </div>
                   );

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import { randomBytes, sha256Hex, toHex } from '@remote-agy/core';
+import { randomBytes, sha256Hex, toHex, CreateUserInputSchema, type UserPublic, type VmRecord } from '@remote-agy/core';
 import {
   createSessionToken,
   SESSION_COOKIE_NAME,
@@ -8,6 +8,15 @@ import {
   verifyUiRequest,
 } from './auth.js';
 import type { WorkerEnv } from './env.js';
+import {
+  buildTenantVmSlug,
+  freestyleCreateVm,
+  freestyleDeleteVm,
+  freestyleExecVm,
+  isTenantVmSlug,
+  MIGRATION_DELETE_DELAY_MS,
+} from './freestyle.js';
+import { verifyS3Bucket } from './s3-verify.js';
 
 export { ControlPlaneDO } from './do.js';
 
@@ -35,14 +44,72 @@ app.use('/api/*', async (c, next) => {
   return middleware(c, next);
 });
 
-function getDoStub(env: WorkerEnv): DurableObjectStub {
-  const id = env.CONTROL_PLANE.idFromName('global');
+function getDoStub(env: WorkerEnv, tenantId = 'admin'): DurableObjectStub {
+  // Primary admin stays on 'global' to preserve existing data seamlessly;
+  // every other tenant gets an isolated Durable Object.
+  const name = !tenantId || tenantId === 'admin' || tenantId === 'dev-user' ? 'global' : `tenant:${tenantId}`;
+  const id = env.CONTROL_PLANE.idFromName(name);
   return env.CONTROL_PLANE.get(id);
 }
 
-async function forwardToDo(env: WorkerEnv, path: string, init?: RequestInit): Promise<Response> {
-  const stub = getDoStub(env);
+function getRegistryStub(env: WorkerEnv): DurableObjectStub {
+  const id = env.CONTROL_PLANE.idFromName('__registry__');
+  return env.CONTROL_PLANE.get(id);
+}
+
+async function forwardToRegistry(env: WorkerEnv, path: string, init?: RequestInit): Promise<Response> {
+  const stub = getRegistryStub(env);
   return stub.fetch(new Request(`https://do.internal${path}`, init));
+}
+
+async function ensureRegistryBootstrapped(env: WorkerEnv): Promise<void> {
+  if (!env.ADMIN_PASSWORD) return;
+  await forwardToRegistry(env, '/internal/registry/bootstrap-admin', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username: env.ADMIN_USERNAME || 'admin',
+      password: env.ADMIN_PASSWORD,
+    }),
+  });
+}
+
+async function forwardToDo(env: WorkerEnv, path: string, init?: RequestInit, tenantId = 'admin'): Promise<Response> {
+  const stub = getDoStub(env, tenantId);
+  return stub.fetch(new Request(`https://do.internal${path}`, init));
+}
+
+async function resolveAgentAuth(req: Request, env: WorkerEnv): Promise<{ deviceId: string; userId: string } | null> {
+  const auth = req.headers.get('Authorization') ?? '';
+  if (!auth.startsWith('Bearer ')) return null;
+  const token = auth.slice('Bearer '.length).trim();
+  if (!token) return null;
+
+  // Check central registry for multi-tenant device routing first
+  const routeRes = await forwardToRegistry(env, '/internal/registry/device-route/resolve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token }),
+  });
+  const routeData = (await routeRes.json()) as { userId?: string | null; deviceId?: string | null };
+  const tenantId = routeData.userId || 'admin';
+
+  const res = await forwardToDo(env, '/internal/verify-device', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token }),
+  }, tenantId);
+  const data = (await res.json()) as { device: { id: string } | null };
+  if (!data.device?.id) return null;
+  return { deviceId: data.device.id, userId: tenantId };
+}
+
+async function resolveRequestTenant(req: Request, env: WorkerEnv): Promise<string> {
+  const agent = await resolveAgentAuth(req, env);
+  if (agent) return agent.userId;
+  const ui = await verifyUiRequest(req, env);
+  if (ui) return ui.user.sub;
+  return 'admin';
 }
 
 async function authenticateUi(req: Request, env: WorkerEnv): Promise<boolean> {
@@ -50,17 +117,8 @@ async function authenticateUi(req: Request, env: WorkerEnv): Promise<boolean> {
 }
 
 async function authenticateAgent(req: Request, env: WorkerEnv): Promise<string | null> {
-  const auth = req.headers.get('Authorization') ?? '';
-  if (!auth.startsWith('Bearer ')) return null;
-  const token = auth.slice('Bearer '.length).trim();
-  if (!token) return null;
-  const res = await forwardToDo(env, '/internal/verify-device', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token }),
-  });
-  const data = (await res.json()) as { device: { id: string } | null };
-  return data.device?.id ?? null;
+  const agent = await resolveAgentAuth(req, env);
+  return agent?.deviceId ?? null;
 }
 
 async function authenticateUiOrAgent(req: Request, env: WorkerEnv): Promise<boolean> {
@@ -69,7 +127,7 @@ async function authenticateUiOrAgent(req: Request, env: WorkerEnv): Promise<bool
 }
 
 app.get('/api/health', (c) => {
-  return c.json({ ok: true, service: 'remote-agy-control-plane', version: '0.13.0' });
+  return c.json({ ok: true, service: 'remote-agy-control-plane', version: '0.14.0' });
 });
 
 app.get('/api/auth/session', async (c) => {
@@ -89,21 +147,56 @@ app.get('/api/auth/session', async (c) => {
 });
 
 app.post('/api/auth/login', async (c) => {
-  if (!c.env.ADMIN_PASSWORD) {
-    return c.json({ error: 'ADMIN_PASSWORD is not configured on Worker' }, 400);
-  }
-  let body: { password?: unknown };
+  await ensureRegistryBootstrapped(c.env);
+
+  let body: { username?: unknown; password?: unknown };
   try {
-    body = (await c.req.json()) as { password?: unknown };
+    body = (await c.req.json()) as { username?: unknown; password?: unknown };
   } catch {
     return c.json({ error: 'Invalid JSON body' }, 400);
   }
+  const username = typeof body.username === 'string' ? body.username.trim() : '';
   const password = typeof body.password === 'string' ? body.password : '';
-  if (!(await verifyAdminPassword(password, c.env))) {
-    return c.json({ error: 'Invalid admin password' }, 401);
+  if (!password) {
+    return c.json({ error: 'Password is required' }, 400);
   }
 
-  const token = await createSessionToken(c.env);
+  let matchedUser: UserPublic | null = null;
+  if (username) {
+    const regRes = await forwardToRegistry(c.env, '/internal/registry/verify-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    });
+    const regData = (await regRes.json()) as { user: UserPublic | null };
+    matchedUser = regData.user;
+  }
+
+  // Backward-compatible fallback: allow direct ADMIN_PASSWORD login without username (or matching admin username)
+  if (!matchedUser && c.env.ADMIN_PASSWORD) {
+    const adminUser = (c.env.ADMIN_USERNAME || 'admin').toLowerCase();
+    if ((!username || username.toLowerCase() === adminUser) && (await verifyAdminPassword(password, c.env))) {
+      matchedUser = {
+        id: 'admin',
+        username: adminUser,
+        role: 'admin',
+        maxVms: 1,
+        disabled: false,
+        createdAt: new Date().toISOString(),
+      };
+    }
+  }
+
+  if (!matchedUser) {
+    return c.json({ error: 'Invalid username or password' }, 401);
+  }
+
+  const token = await createSessionToken(c.env, {
+    sub: matchedUser.id,
+    username: matchedUser.username,
+    role: matchedUser.role,
+    email: `${matchedUser.username}@ragy.local`,
+  });
   const isHttps = new URL(c.req.url).protocol === 'https:';
   const cookieAttrs = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
@@ -117,8 +210,477 @@ app.post('/api/auth/login', async (c) => {
   return c.json({
     ok: true,
     token,
-    user: { email: 'admin@ragy.local', sub: 'admin' },
+    user: {
+      sub: matchedUser.id,
+      username: matchedUser.username,
+      role: matchedUser.role,
+      email: `${matchedUser.username}@ragy.local`,
+    },
   });
+});
+
+// ---- Admin User Management (multi-tenant) ----
+app.get('/api/admin/users', async (c) => {
+  const verified = await verifyUiRequest(c.req.raw, c.env);
+  if (!verified) return c.json({ error: 'Unauthorized' }, 401);
+  if (verified.user.role !== 'admin') return c.json({ error: 'Forbidden' }, 403);
+  await ensureRegistryBootstrapped(c.env);
+  return forwardToRegistry(c.env, '/internal/registry/users', { method: 'GET' });
+});
+
+app.post('/api/admin/users', async (c) => {
+  const verified = await verifyUiRequest(c.req.raw, c.env);
+  if (!verified) return c.json({ error: 'Unauthorized' }, 401);
+  if (verified.user.role !== 'admin') return c.json({ error: 'Forbidden' }, 403);
+  await ensureRegistryBootstrapped(c.env);
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON body' }, 400);
+  }
+  const parsed = CreateUserInputSchema.safeParse(raw);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message || 'Invalid user payload' }, 400);
+  }
+  return forwardToRegistry(c.env, '/internal/registry/users', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(parsed.data),
+  });
+});
+
+app.delete('/api/admin/users/:id', async (c) => {
+  const verified = await verifyUiRequest(c.req.raw, c.env);
+  if (!verified) return c.json({ error: 'Unauthorized' }, 401);
+  if (verified.user.role !== 'admin') return c.json({ error: 'Forbidden' }, 403);
+  const id = c.req.param('id');
+  return forwardToRegistry(c.env, `/internal/registry/users/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+});
+
+app.post('/api/admin/users/:id/reset-password', async (c) => {
+  const verified = await verifyUiRequest(c.req.raw, c.env);
+  if (!verified) return c.json({ error: 'Unauthorized' }, 401);
+  if (verified.user.role !== 'admin') return c.json({ error: 'Forbidden' }, 403);
+  const id = c.req.param('id');
+  let body: { password?: string };
+  try {
+    body = (await c.req.json()) as { password?: string };
+  } catch {
+    return c.json({ error: 'Invalid JSON body' }, 400);
+  }
+  if (!body.password || body.password.length < 6) {
+    return c.json({ error: 'Password must be at least 6 characters' }, 400);
+  }
+  return forwardToRegistry(c.env, `/internal/registry/users/${encodeURIComponent(id)}/reset-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: body.password }),
+  });
+});
+
+// ---- Backblaze B2 / S3 Bucket Verification ----
+app.post('/api/storage/verify', async (c) => {
+  const verified = await verifyUiRequest(c.req.raw, c.env);
+  if (!verified) return c.json({ error: 'Unauthorized' }, 401);
+  let body: {
+    endpoint?: string;
+    bucketName?: string;
+    accessKeyId?: string;
+    secretAccessKey?: string;
+  };
+  try {
+    body = (await c.req.json()) as typeof body;
+  } catch {
+    return c.json({ error: 'Invalid JSON body' }, 400);
+  }
+  const result = await verifyS3Bucket({
+    endpoint: body.endpoint ?? '',
+    bucketName: body.bucketName ?? '',
+    accessKeyId: body.accessKeyId ?? '',
+    secretAccessKey: body.secretAccessKey ?? '',
+  });
+  if (!result.ok) {
+    return c.json({ ok: false, error: result.error }, result.status >= 400 && result.status < 600 ? (result.status as 400 | 403 | 404 | 502) : 400);
+  }
+  return c.json({ ok: true });
+});
+
+// ---- Managed Freestyle VM Proxy (keeps FREESTYLE_API_KEY strictly on Worker) ----
+app.get('/api/vms/managed', async (c) => {
+  const verified = await verifyUiRequest(c.req.raw, c.env);
+  if (!verified) return c.json({ error: 'Unauthorized' }, 401);
+  const tenantId = verified.user.sub;
+  const res = await forwardToDo(c.env, '/internal/state', { method: 'GET' }, tenantId);
+  const data = (await res.json()) as { vms?: VmRecord[] };
+  return c.json({
+    freestyleConfigured: Boolean(c.env.FREESTYLE_API_KEY),
+    maxActiveVms: 1,
+    vms: data.vms ?? [],
+  });
+});
+
+app.post('/api/vms/managed/create', async (c) => {
+  const verified = await verifyUiRequest(c.req.raw, c.env);
+  if (!verified) return c.json({ error: 'Unauthorized' }, 401);
+  if (!c.env.FREESTYLE_API_KEY) {
+    return c.json({ error: 'FREESTYLE_API_KEY is not configured on Worker' }, 503);
+  }
+  const tenantId = verified.user.sub;
+  let body: { slug?: string; snapshot?: string; migrate?: boolean } = {};
+  try {
+    body = (await c.req.json()) as { slug?: string; snapshot?: string; migrate?: boolean };
+  } catch {
+    // defaults
+  }
+
+  const stateRes = await forwardToDo(c.env, '/internal/state', { method: 'GET' }, tenantId);
+  const stateData = (await stateRes.json()) as { vms?: VmRecord[] };
+  const existingVms = stateData.vms ?? [];
+  const migrate = Boolean(body.migrate);
+
+  // Enforce strict quota: 1 VM normally, up to 2 temporarily during migration
+  if (existingVms.length >= 2) {
+    return c.json(
+      { error: 'Maximum VM limit reached (2 during migration). Please wait for the previous VM to be deleted or delete it first.' },
+      409
+    );
+  }
+  if (existingVms.length >= 1 && !migrate) {
+    return c.json(
+      { error: 'You already have 1 active VM. Use migrate mode to create a replacement (the previous VM will auto-delete after 24 hours).' },
+      409
+    );
+  }
+
+  const baseName = (body.slug || 'vm').trim();
+  const slug = buildTenantVmSlug(tenantId, migrate ? `${baseName}-${Date.now().toString(36).slice(-4)}` : baseName);
+  const snapshot = body.snapshot || 'freestyle/ubuntu';
+
+  const createRes = await freestyleCreateVm(c.env, slug, snapshot);
+  if (!createRes.ok) {
+    return c.json({ error: createRes.error || 'Failed to create Freestyle VM', details: createRes.data }, createRes.status === 409 ? 409 : 502);
+  }
+
+  // If migrating, schedule the previous VM(s) for automatic deletion in 24 hours
+  if (migrate && existingVms.length > 0) {
+    const deleteAfter = new Date(Date.now() + MIGRATION_DELETE_DELAY_MS).toISOString();
+    for (const oldVm of existingVms) {
+      await forwardToDo(
+        c.env,
+        `/internal/vms/${encodeURIComponent(oldVm.id)}/schedule-delete`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deleteAfter, isMigrationTemp: true }),
+        },
+        tenantId
+      );
+    }
+  }
+
+  const saveRes = await forwardToDo(
+    c.env,
+    '/internal/vms',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        slug,
+        snapshot,
+        status: 'provisioning',
+        primary: true,
+        backupIntervalMin: 360,
+        ownerUserId: tenantId,
+        managed: true,
+      }),
+    },
+    tenantId
+  );
+  const saved = (await saveRes.json()) as { vm?: VmRecord };
+
+  return c.json({
+    ok: true,
+    vm: saved.vm,
+    migratedFromCount: migrate ? existingVms.length : 0,
+    oldVmDeleteAfterHours: migrate && existingVms.length > 0 ? 24 : null,
+  });
+});
+
+app.delete('/api/vms/managed/:slug', async (c) => {
+  const verified = await verifyUiRequest(c.req.raw, c.env);
+  if (!verified) return c.json({ error: 'Unauthorized' }, 401);
+  const tenantId = verified.user.sub;
+  const slug = c.req.param('slug');
+  if (verified.user.role !== 'admin' && !isTenantVmSlug(tenantId, slug)) {
+    return c.json({ error: 'Forbidden: VM does not belong to this user' }, 403);
+  }
+  if (c.env.FREESTYLE_API_KEY) {
+    await freestyleDeleteVm(c.env, slug);
+  }
+  await forwardToDo(c.env, `/internal/vms/${encodeURIComponent(slug)}`, { method: 'DELETE' }, tenantId);
+  return c.json({ ok: true });
+});
+
+app.post('/api/vms/managed/:slug/exec', async (c) => {
+  const verified = await verifyUiRequest(c.req.raw, c.env);
+  if (!verified) return c.json({ error: 'Unauthorized' }, 401);
+  if (!c.env.FREESTYLE_API_KEY) {
+    return c.json({ error: 'FREESTYLE_API_KEY is not configured on Worker' }, 503);
+  }
+  const tenantId = verified.user.sub;
+  const slug = c.req.param('slug');
+  if (verified.user.role !== 'admin' && !isTenantVmSlug(tenantId, slug)) {
+    return c.json({ error: 'Forbidden: VM does not belong to this user' }, 403);
+  }
+  const body = (await c.req.json()) as { command?: string };
+  if (!body.command) return c.json({ error: 'command is required' }, 400);
+  const res = await freestyleExecVm(c.env, slug, body.command);
+  if (!res.ok) return c.json({ error: res.error || 'Exec failed' }, 502);
+  return c.json({ ok: true, result: res.data });
+});
+
+// ---- Automated Antigravity CLI (agy) OAuth Login via Freestyle VM PTY ----
+const AGY_LOGIN_PY = `
+import fcntl, os, pty, re, select, struct, termios, time
+
+URL_FILE = '/tmp/ragy_agy_url.txt'
+CODE_FILE = '/tmp/ragy_agy_code.txt'
+STATUS_FILE = '/tmp/ragy_agy_status.txt'
+TAIL_FILE = '/tmp/ragy_agy_tail.txt'
+STAGE_HOME = '/tmp/ragy_agy_stage_home'
+
+def strip_ansi(s):
+    return re.sub(r'\\x1b\\[[0-9;?]*[ -/]*[@-~]|\\x1b\\][^\\x07]*\\x07', '', s)
+
+def write_file(path, text):
+    with open(path, 'w') as f:
+        f.write(text)
+
+REAL_HOME = os.path.expanduser('~')
+AGY_BIN = os.path.join(REAL_HOME, '.local', 'bin', 'agy')
+
+def get_token_file(since_ts=0):
+    exact_paths = [
+        os.path.join(STAGE_HOME, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+        os.path.join(STAGE_HOME, '.config', 'antigravity', 'credential-user-scope'),
+    ]
+    for p in exact_paths:
+        try:
+            st = os.stat(p)
+            if st.st_size > 20 and (since_ts == 0 or st.st_mtime >= since_ts - 2):
+                return p
+        except OSError:
+            pass
+    return None
+
+def has_auth_token(since_ts=0):
+    return get_token_file(since_ts) is not None
+
+import shutil
+for p in (URL_FILE, CODE_FILE, STATUS_FILE, TAIL_FILE):
+    try: os.remove(p)
+    except OSError: pass
+shutil.rmtree(STAGE_HOME, ignore_errors=True)
+os.makedirs(STAGE_HOME, exist_ok=True)
+os.symlink(os.path.join(REAL_HOME, '.local'), os.path.join(STAGE_HOME, '.local'))
+
+write_file(STATUS_FILE, 'starting')
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ['HOME'] = STAGE_HOME
+    os.execvp(AGY_BIN, [AGY_BIN])
+else:
+    # Wide terminal prevents OAuth URL line-wrapping
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 500, 0, 0))
+    buf = ''
+    sent_enter = False
+    found_url = False
+    sent_code = False
+    sent_code_ts = 0
+    start = time.time()
+    while time.time() - start < 300:
+        r, _, _ = select.select([fd], [], [], 0.3)
+        if r:
+            try:
+                chunk = os.read(fd, 8192)
+                if not chunk:
+                    break
+                buf += chunk.decode('utf-8', 'ignore')
+            except OSError:
+                break
+        clean = strip_ansi(buf)
+        if sent_code:
+            try:
+                write_file(TAIL_FILE, clean[-600:])
+            except OSError:
+                pass
+        if not sent_enter and ('Continue with Google' in clean or 'Google OAuth' in clean):
+            time.sleep(0.4)
+            os.write(fd, b'\\r')
+            sent_enter = True
+            buf = ''
+            continue
+        if sent_enter and not found_url and 'https://accounts.google.com/' in clean:
+            joined = re.sub(r'\\r?\\n\\s*', '', clean)
+            m = re.search(r'(https://accounts\\.google\\.com/o/oauth2/auth\\?[^\\s]+)', joined)
+            if m:
+                write_file(URL_FILE, m.group(1))
+                write_file(STATUS_FILE, 'waiting_code')
+                found_url = True
+        if found_url and not sent_code and os.path.exists(CODE_FILE):
+            with open(CODE_FILE) as f:
+                code = f.read().strip()
+            if code:
+                sent_code_ts = time.time()
+                os.write(fd, code.encode('utf-8'))
+                time.sleep(0.15)
+                os.write(fd, b'\\r')
+                sent_code = True
+                write_file(STATUS_FILE, 'verifying')
+                buf = ''
+        if sent_code:
+            low = clean.lower()
+            tok_path = get_token_file(sent_code_ts)
+            if tok_path:
+                time.sleep(1.5)
+                dst_dir = os.path.join(REAL_HOME, '.gemini', 'antigravity-cli')
+                os.makedirs(dst_dir, exist_ok=True)
+                shutil.copy2(tok_path, os.path.join(dst_dir, 'antigravity-oauth-token'))
+                os.chmod(os.path.join(dst_dir, 'antigravity-oauth-token'), 0o600)
+                shutil.rmtree(STAGE_HOME, ignore_errors=True)
+                write_file(STATUS_FILE, 'done')
+                break
+            if 'not eligible for antigravity' in low:
+                write_file(STATUS_FILE, 'error:Signed in, but Google reports this account is not eligible for Antigravity in its current location (patcher does not yet support this agy CLI version).')
+                break
+            if any(k in low for k in ('invalid_grant', 'invalid code', 'expired code', 'failed to exchange', 'bad verification code')):
+                write_file(STATUS_FILE, 'error:Invalid or expired authorization code.')
+                break
+    try:
+        os.kill(pid, 9)
+    except Exception:
+        pass
+    try:
+        with open(STATUS_FILE) as f:
+            st = f.read().strip()
+    except OSError:
+        st = ''
+    if st not in ('done',) and not st.startswith('error:'):
+        if has_auth_token(sent_code_ts if sent_code else 0):
+            write_file(STATUS_FILE, 'done')
+        else:
+            write_file(STATUS_FILE, 'error:Login session ended before completing authentication.')
+`;
+
+app.post('/api/vms/managed/:slug/agy-login/start', async (c) => {
+  const verified = await verifyUiRequest(c.req.raw, c.env);
+  if (!verified) return c.json({ error: 'Unauthorized' }, 401);
+  if (!c.env.FREESTYLE_API_KEY) {
+    return c.json({ error: 'FREESTYLE_API_KEY is not configured on Worker' }, 503);
+  }
+  const tenantId = verified.user.sub;
+  const slug = c.req.param('slug');
+  if (verified.user.role !== 'admin' && !isTenantVmSlug(tenantId, slug)) {
+    return c.json({ error: 'Forbidden: VM does not belong to this user' }, 403);
+  }
+
+  const pyB64 = btoa(AGY_LOGIN_PY);
+  const startCmd = [
+    'bash -lc \'',
+    'if [ ! -x "$HOME/.local/bin/agy" ]; then curl -fsSL https://antigravity.google/cli/install.sh | bash >/tmp/ragy_agy_install.log 2>&1 || { echo "error:Failed to install agy CLI: $(tail -n 3 /tmp/ragy_agy_install.log)"; exit 1; }; fi;',
+    'if [ -f /tmp/ragy_agy_login.pid ]; then kill "$(cat /tmp/ragy_agy_login.pid)" 2>/dev/null || true; rm -f /tmp/ragy_agy_login.pid; fi;',
+    'rm -f /tmp/ragy_agy_url.txt /tmp/ragy_agy_code.txt /tmp/ragy_agy_status.txt;',
+    `echo ${pyB64} | base64 -d > /tmp/ragy_agy_login.py;`,
+    'nohup python3 /tmp/ragy_agy_login.py >/tmp/ragy_agy_login.log 2>&1 &',
+    'echo $! > /tmp/ragy_agy_login.pid;',
+    'for i in $(seq 1 50); do',
+    '  if [ -s /tmp/ragy_agy_url.txt ]; then cat /tmp/ragy_agy_url.txt; exit 0; fi;',
+    '  if grep -q "^error:" /tmp/ragy_agy_status.txt 2>/dev/null; then cat /tmp/ragy_agy_status.txt; exit 1; fi;',
+    '  sleep 0.5;',
+    'done;',
+    'echo "error:Timed out waiting for Google OAuth URL. Log: $(tail -n 3 /tmp/ragy_agy_login.log 2>/dev/null)"; exit 1',
+    '\'',
+  ].join(' ');
+
+  const res = await freestyleExecVm(c.env, slug, startCmd, 120_000);
+  const out = typeof res.data === 'object' && res.data && 'stdout' in res.data
+    ? String((res.data as { stdout?: unknown }).stdout ?? '').trim()
+    : '';
+  const errOut = typeof res.data === 'object' && res.data && 'stderr' in res.data
+    ? String((res.data as { stderr?: unknown }).stderr ?? '').trim()
+    : '';
+
+  if (!res.ok || !out.startsWith('https://accounts.google.com/')) {
+    return c.json(
+      { ok: false, error: out.replace(/^error:/, '') || errOut || res.error || 'Failed to start agy login session.' },
+      502
+    );
+  }
+  return c.json({ ok: true, authUrl: out });
+});
+
+app.post('/api/vms/managed/:slug/agy-login/submit', async (c) => {
+  const verified = await verifyUiRequest(c.req.raw, c.env);
+  if (!verified) return c.json({ error: 'Unauthorized' }, 401);
+  if (!c.env.FREESTYLE_API_KEY) {
+    return c.json({ error: 'FREESTYLE_API_KEY is not configured on Worker' }, 503);
+  }
+  const tenantId = verified.user.sub;
+  const slug = c.req.param('slug');
+  if (verified.user.role !== 'admin' && !isTenantVmSlug(tenantId, slug)) {
+    return c.json({ error: 'Forbidden: VM does not belong to this user' }, 403);
+  }
+  let body: { code?: string; label?: string };
+  try {
+    body = (await c.req.json()) as { code?: string; label?: string };
+  } catch {
+    return c.json({ error: 'Invalid JSON body' }, 400);
+  }
+  const code = (body.code ?? '').trim();
+  const label = (body.label ?? 'primary').trim().replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 48) || 'primary';
+  if (!code) return c.json({ error: 'Authorization code is required.' }, 400);
+
+  const codeB64 = btoa(code);
+  const safeLabel = label.replace(/[^a-zA-Z0-9_-]/g, '-');
+  const submitCmd = [
+    'bash -lc \'',
+    `echo ${codeB64} | base64 -d > /tmp/ragy_agy_code.txt;`,
+    'for i in $(seq 1 50); do',
+    '  ST=$(cat /tmp/ragy_agy_status.txt 2>/dev/null || true);',
+    `  if [ "$ST" = "done" ]; then tmux kill-session -t agy 2>/dev/null || true; if [ -x "$HOME/.local/bin/ragy" ]; then "$HOME/.local/bin/ragy" account save "${safeLabel}" >/dev/null 2>&1 || true; "$HOME/.local/bin/ragy" account switch "${safeLabel}" >/dev/null 2>&1 || true; fi; rm -f /tmp/ragy_agy_url.txt /tmp/ragy_agy_code.txt /tmp/ragy_agy_status.txt /tmp/ragy_agy_tail.txt /tmp/ragy_agy_login.py /tmp/ragy_agy_login.pid; echo "done"; exit 0; fi;`,
+    '  case "$ST" in error:*) echo "$ST"; exit 1;; esac;',
+    '  sleep 0.5;',
+    'done;',
+    'echo "error:Timed out verifying code. Screen: $(tr -s "\\r\\n" " " < /tmp/ragy_agy_tail.txt 2>/dev/null | cut -c1-240)"; exit 1',
+    '\'',
+  ].join(' ');
+
+  const res = await freestyleExecVm(c.env, slug, submitCmd, 60_000);
+  const out = typeof res.data === 'object' && res.data && 'stdout' in res.data
+    ? String((res.data as { stdout?: unknown }).stdout ?? '').trim()
+    : '';
+
+  if (!res.ok || out !== 'done') {
+    return c.json(
+      { ok: false, error: out.replace(/^error:/, '') || res.error || 'Failed to verify authorization code.' },
+      400
+    );
+  }
+  await forwardToDo(
+    c.env,
+    `/internal/accounts/${encodeURIComponent(label)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label, active: true, fileCount: 1 }),
+    },
+    tenantId
+  ).catch(() => null);
+  return c.json({ ok: true, status: 'done', label });
 });
 
 app.post('/api/auth/logout', (c) => {
@@ -149,31 +711,81 @@ app.get('/api/pair/poll', async (c) => {
   return forwardToDo(c.env, `/internal/pair/poll?code=${encodeURIComponent(code)}`, { method: 'GET' });
 });
 
-// Authenticated UI pairing approval
+// Authenticated UI pairing approval (routes paired device into the approving user's DO)
 app.post('/api/pair/approve', async (c) => {
-  if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
-  return forwardToDo(c.env, '/internal/pair/approve', {
+  const verified = await verifyUiRequest(c.req.raw, c.env);
+  if (!verified) return c.json({ error: 'Unauthorized' }, 401);
+  const tenantId = verified.user.sub;
+  const rawBody = await c.req.text();
+  const res = await forwardToDo(c.env, '/internal/pair/approve', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: await c.req.text(),
+    body: rawBody,
+  }, 'admin');
+  const data = (await res.json()) as {
+    ok?: boolean;
+    error?: string;
+    deviceId?: string;
+    deviceToken?: string;
+    device?: { id: string; name: string; role: string; hostname: string; os: string; arch: string; vmSlug?: string | null };
+  };
+  if (!res.ok || !data.ok || !data.deviceToken || !data.device) {
+    return c.json({ error: data.error || 'Failed to approve pairing code' }, (res.status >= 400 && res.status < 600 ? res.status : 400) as 400 | 404 | 410);
+  }
+
+  // Register device route in central registry so agent WS & API calls route to this tenant
+  await forwardToRegistry(c.env, '/internal/registry/device-route', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: data.deviceToken, userId: tenantId, deviceId: data.device.id }),
   });
+
+  // Also insert the device into this tenant's isolated DO so it appears immediately in Paired Clients
+  if (tenantId !== 'admin' && tenantId !== 'dev-user') {
+    await forwardToDo(
+      c.env,
+      '/internal/devices/import',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: data.deviceToken, device: data.device }),
+      },
+      tenantId
+    );
+  }
+
+  return c.json({ ok: true, deviceId: data.deviceId });
 });
 
 // One-time bootstrap token for automated VM provisioning
 app.post('/api/pair/bootstrap', async (c) => {
   if (!(await authenticateUiOrAgent(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
-  return forwardToDo(c.env, '/internal/pair/bootstrap', {
+  const tenantId = await resolveRequestTenant(c.req.raw, c.env);
+  const res = await forwardToDo(c.env, '/internal/pair/bootstrap', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: await c.req.text(),
-  });
+  }, tenantId);
+  const data = (await res.json()) as { ok?: boolean; deviceToken?: string; deviceId?: string; error?: string };
+  if (res.ok && data.ok && data.deviceToken) {
+    await forwardToRegistry(c.env, '/internal/registry/device-route', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: data.deviceToken,
+        userId: tenantId,
+        deviceId: data.deviceId,
+      }),
+    });
+  }
+  return c.json(data, res.status as 200 | 400 | 401 | 500);
 });
 
 app.get('/api/accounts/:name', async (c) => {
   if (!(await authenticateUiOrAgent(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
   return forwardToDo(c.env, `/internal/accounts/${encodeURIComponent(c.req.param('name'))}`, {
     method: 'GET',
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.put('/api/accounts/:name', async (c) => {
@@ -182,14 +794,14 @@ app.put('/api/accounts/:name', async (c) => {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: await c.req.text(),
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.delete('/api/accounts/:name', async (c) => {
   if (!(await authenticateUiOrAgent(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
   return forwardToDo(c.env, `/internal/accounts/${encodeURIComponent(c.req.param('name'))}`, {
     method: 'DELETE',
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.get('/api/github-vault', async (c) => {
@@ -198,7 +810,7 @@ app.get('/api/github-vault', async (c) => {
     return c.json({ error: 'Unauthorized' }, 401);
   }
   const wantSecrets = isAgent && c.req.query('includeSecrets') === '1' ? '?includeSecrets=1' : '';
-  return forwardToDo(c.env, `/internal/github-vault${wantSecrets}`, { method: 'GET' });
+  return forwardToDo(c.env, `/internal/github-vault${wantSecrets}`, { method: 'GET' }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.put('/api/github-vault', async (c) => {
@@ -207,7 +819,7 @@ app.put('/api/github-vault', async (c) => {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: await c.req.text(),
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 const DEFAULT_GITHUB_CLIENT_ID = '178c6fc778ccc68e1d6a';
@@ -316,7 +928,7 @@ app.post('/api/github/oauth/poll', async (c) => {
     headers: {
       Authorization: `Bearer ${tokenData.access_token}`,
       Accept: 'application/vnd.github+json',
-      'User-Agent': 'remote-agy/0.13.0',
+      'User-Agent': 'remote-agy/0.14.0',
     },
   });
   if (!userRes.ok) {
@@ -333,7 +945,7 @@ app.post('/api/github/oauth/poll', async (c) => {
       pat: tokenData.access_token,
       active: true,
     }),
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
   if (!saveRes.ok) {
     const errText = await saveRes.text();
     return c.json({ error: `Failed to save GitHub account: ${errText}` }, 500);
@@ -351,7 +963,7 @@ app.post('/api/github/oauth/complete', async (c) => {
     headers: {
       Authorization: `Bearer ${accessToken}`,
       Accept: 'application/vnd.github+json',
-      'User-Agent': 'remote-agy/0.13.0',
+      'User-Agent': 'remote-agy/0.14.0',
     },
   });
   if (!userRes.ok) {
@@ -364,7 +976,7 @@ app.post('/api/github/oauth/complete', async (c) => {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, pat: accessToken, active: true }),
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
   if (!saveRes.ok) {
     const errText = await saveRes.text();
     return c.json({ error: `Failed to save GitHub account: ${errText}` }, 500);
@@ -376,14 +988,14 @@ app.post('/api/github/accounts/:id/switch', async (c) => {
   if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
   return forwardToDo(c.env, `/internal/github/accounts/${encodeURIComponent(c.req.param('id'))}/switch`, {
     method: 'POST',
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.delete('/api/github/accounts/:id', async (c) => {
   if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
   return forwardToDo(c.env, `/internal/github/accounts/${encodeURIComponent(c.req.param('id'))}`, {
     method: 'DELETE',
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 const DEFAULT_CF_OAUTH_CLIENT_ID = '54d11594-84e4-41aa-b438-e81b8fa78ee7';
@@ -587,14 +1199,14 @@ app.get('/api/cloudflare/accounts', async (c) => {
 // State & Resources (UI or Paired Agent)
 app.get('/api/state', async (c) => {
   if (!(await authenticateUiOrAgent(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
-  return forwardToDo(c.env, '/internal/state', { method: 'GET' });
+  return forwardToDo(c.env, '/internal/state', { method: 'GET' }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.post('/api/devices/:id/revoke', async (c) => {
   if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
   return forwardToDo(c.env, `/internal/devices/${encodeURIComponent(c.req.param('id'))}/revoke`, {
     method: 'POST',
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.post('/api/buckets', async (c) => {
@@ -603,21 +1215,21 @@ app.post('/api/buckets', async (c) => {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: await c.req.text(),
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.delete('/api/buckets/:id', async (c) => {
   if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
   return forwardToDo(c.env, `/internal/buckets/${encodeURIComponent(c.req.param('id'))}`, {
     method: 'DELETE',
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 // Paired agents fetch decrypted R2 credentials directly over TLS
 app.get('/api/buckets/credentials', async (c) => {
   const deviceId = await authenticateAgent(c.req.raw, c.env);
   if (!deviceId) return c.json({ error: 'Agent token required' }, 401);
-  return forwardToDo(c.env, '/internal/buckets/credentials', { method: 'GET' });
+  return forwardToDo(c.env, '/internal/buckets/credentials', { method: 'GET' }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.post('/api/projects', async (c) => {
@@ -626,7 +1238,7 @@ app.post('/api/projects', async (c) => {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: await c.req.text(),
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.patch('/api/projects/:id', async (c) => {
@@ -635,21 +1247,21 @@ app.patch('/api/projects/:id', async (c) => {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: await c.req.text(),
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.delete('/api/projects/:id', async (c) => {
   if (!(await authenticateUiOrAgent(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
   return forwardToDo(c.env, `/internal/projects/${encodeURIComponent(c.req.param('id'))}`, {
     method: 'DELETE',
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.get('/api/env/:projectId', async (c) => {
   if (!(await authenticateUiOrAgent(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
   return forwardToDo(c.env, `/internal/env/${encodeURIComponent(c.req.param('projectId'))}`, {
     method: 'GET',
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.put('/api/env/:projectId', async (c) => {
@@ -658,7 +1270,7 @@ app.put('/api/env/:projectId', async (c) => {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: await c.req.text(),
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.post('/api/vms', async (c) => {
@@ -667,19 +1279,19 @@ app.post('/api/vms', async (c) => {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: await c.req.text(),
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.delete('/api/vms/:id', async (c) => {
   if (!(await authenticateUiOrAgent(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
   return forwardToDo(c.env, `/internal/vms/${encodeURIComponent(c.req.param('id'))}`, {
     method: 'DELETE',
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.get('/api/settings', async (c) => {
   if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
-  return forwardToDo(c.env, '/internal/settings', { method: 'GET' });
+  return forwardToDo(c.env, '/internal/settings', { method: 'GET' }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.put('/api/settings', async (c) => {
@@ -688,7 +1300,7 @@ app.put('/api/settings', async (c) => {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: await c.req.text(),
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.post('/api/jobs', async (c) => {
@@ -697,14 +1309,14 @@ app.post('/api/jobs', async (c) => {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: await c.req.text(),
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 app.post('/api/alerts/:id/dismiss', async (c) => {
   if (!(await authenticateUi(c.req.raw, c.env))) return c.json({ error: 'Unauthorized' }, 401);
   return forwardToDo(c.env, `/internal/alerts/${encodeURIComponent(c.req.param('id'))}/dismiss`, {
     method: 'POST',
-  });
+  }, await resolveRequestTenant(c.req.raw, c.env));
 });
 
 // Telegram Bot & TelContent Receiver
@@ -823,21 +1435,22 @@ app.get('/ws', async (c) => {
 
   const role = c.req.query('role');
   if (role === 'ui') {
-    if (!(await authenticateUi(c.req.raw, c.env))) {
+    const verified = await verifyUiRequest(c.req.raw, c.env);
+    if (!verified) {
       return c.text('Unauthorized UI WebSocket', 401);
     }
-    const stub = getDoStub(c.env);
+    const stub = getDoStub(c.env, verified.user.sub);
     return stub.fetch(new Request('https://do.internal/ws?role=ui', c.req.raw));
   }
 
   if (role === 'agent') {
-    const deviceId = await authenticateAgent(c.req.raw, c.env);
-    if (!deviceId) {
+    const agent = await resolveAgentAuth(c.req.raw, c.env);
+    if (!agent) {
       return c.text('Unauthorized Agent WebSocket', 401);
     }
-    const stub = getDoStub(c.env);
+    const stub = getDoStub(c.env, agent.userId);
     return stub.fetch(
-      new Request(`https://do.internal/ws?role=agent&deviceId=${encodeURIComponent(deviceId)}`, c.req.raw)
+      new Request(`https://do.internal/ws?role=agent&deviceId=${encodeURIComponent(agent.deviceId)}`, c.req.raw)
     );
   }
 

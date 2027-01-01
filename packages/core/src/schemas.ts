@@ -62,12 +62,16 @@ export const VmRecordSchema = z.object({
   primary: z.boolean().default(false),
   createdAt: z.string().datetime(),
   expiresAt: z.string().datetime(),
-  backupIntervalMin: z.union([z.literal(30), z.literal(60), z.literal(180)]).default(180),
+  backupIntervalMin: z.union([z.literal(30), z.literal(60), z.literal(180), z.literal(360)]).default(360),
   activeAccount: ProfileNameSchema.optional(),
   agyPatched: z.boolean().default(false),
   tmuxRunning: z.boolean().default(false),
   lastBackupAt: z.string().datetime().optional(),
   deviceId: z.string().optional(),
+  ownerUserId: z.string().optional(),
+  managed: z.boolean().optional(),
+  isMigrationTemp: z.boolean().optional(),
+  deleteAfter: z.string().datetime().optional(),
 });
 export type VmRecord = z.infer<typeof VmRecordSchema>;
 
@@ -81,7 +85,13 @@ export const R2BucketInputSchema = z
   .object({
     label: z.string().min(1).max(64),
     accountId: z.string().max(128).optional().default(''),
-    endpoint: z.string().url().optional(),
+    endpoint: z
+      .preprocess((val) => {
+        if (typeof val !== 'string') return val;
+        const trimmed = val.trim().replace(/\/+$/, '');
+        if (!trimmed) return undefined;
+        return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      }, z.string().url().optional()),
     bucketName: z.string().min(1).max(63),
     accessKeyId: z.string().min(1),
     secretAccessKey: z.string().min(1),
@@ -384,3 +394,30 @@ export const TelegramContentItemSchema = z.object({
   deliveredAt: z.string().datetime().optional(),
 });
 export type TelegramContentItem = z.infer<typeof TelegramContentItemSchema>;
+
+export const UserRoleSchema = z.enum(['admin', 'user']);
+export type UserRole = z.infer<typeof UserRoleSchema>;
+
+export const UsernameSchema = z
+  .string()
+  .min(3)
+  .max(32)
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/, 'Username may only contain letters, numbers, dots, underscores, and hyphens.');
+
+export const UserPublicSchema = z.object({
+  id: z.string().min(1),
+  username: UsernameSchema,
+  role: UserRoleSchema,
+  maxVms: z.number().int().min(1).max(10).default(1),
+  disabled: z.boolean().default(false),
+  createdAt: z.string().datetime(),
+});
+export type UserPublic = z.infer<typeof UserPublicSchema>;
+
+export const CreateUserInputSchema = z.object({
+  username: UsernameSchema,
+  password: z.string().min(6).max(128),
+  role: UserRoleSchema.default('user'),
+  maxVms: z.number().int().min(1).max(10).default(1),
+});
+export type CreateUserInput = z.infer<typeof CreateUserInputSchema>;

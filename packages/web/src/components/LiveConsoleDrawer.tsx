@@ -49,28 +49,28 @@ export function LiveConsoleDrawer({
 
   return (
     <div
-      className="border-t shrink-0"
+      className="border-t shrink-0 mb-[78px] md:mb-0"
       style={{
         backgroundColor: 'var(--bg-surface)',
         borderColor: 'var(--border-subtle)',
       }}
     >
-      <div className="h-11 px-5 flex items-center justify-between text-sm">
+      <div className="h-11 px-3 sm:px-5 flex items-center justify-between gap-2 text-xs sm:text-sm">
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          className="flex items-center gap-2 font-mono"
+          className="flex items-center gap-1.5 sm:gap-2 font-mono whitespace-nowrap min-w-0"
           style={{ color: 'var(--text-primary)' }}
         >
-          <TerminalIcon className="w-4 h-4" />
+          <TerminalIcon className="w-4 h-4 shrink-0" />
           <span>CONSOLE</span>
           {activeJob ? (
-            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 text-xs border rounded" style={{ borderColor: 'var(--border-active)' }}>
-              <SpinnerIcon className="w-3.5 h-3.5" />
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border rounded truncate" style={{ borderColor: 'var(--border-active)' }}>
+              <SpinnerIcon className="w-3 h-3 shrink-0" />
               {activeJob.type} ({elapsedSec}s)
             </span>
           ) : (
-            <span className="text-xs" style={{ color: 'var(--text-muted)' }}>({logs.length} lines)</span>
+            <span className="text-[11px] whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>({logs.length})</span>
           )}
         </button>
 

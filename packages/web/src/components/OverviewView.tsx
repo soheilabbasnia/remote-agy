@@ -25,6 +25,56 @@ function daysUntil(iso: string): number {
   return Math.max(0, Math.ceil((Date.parse(iso) - Date.now()) / (1000 * 60 * 60 * 24)));
 }
 
+function formatSnapshotTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function getSnapshotLabel(s: SnapshotRecord): string {
+  const projectTag = s.tags?.find((t) => t.startsWith('project:'));
+  if (projectTag) return projectTag.slice('project:'.length);
+  if (s.tags && s.tags.length > 0) return s.tags[0]!;
+  if (s.paths && s.paths.length > 0) {
+    const p = s.paths[0]!.replace(/\/+$/, '');
+    const parts = p.split('/');
+    return parts[parts.length - 1] || p;
+  }
+  return s.shortId;
+}
+
+interface SnapshotGroup {
+  key: string;
+  time: string;
+  hostname: string;
+  items: SnapshotRecord[];
+}
+
+function groupSnapshotsByRun(snapshots: SnapshotRecord[], windowMs = 3 * 60 * 1000): SnapshotGroup[] {
+  const sorted = [...snapshots].sort((a, b) => Date.parse(b.time) - Date.parse(a.time));
+  const groups: SnapshotGroup[] = [];
+  for (const s of sorted) {
+    const ts = Date.parse(s.time);
+    const last = groups[groups.length - 1];
+    if (
+      last &&
+      last.hostname === s.hostname &&
+      Math.abs(Date.parse(last.time) - ts) <= windowMs
+    ) {
+      last.items.push(s);
+    } else {
+      groups.push({
+        key: `${s.hostname}-${s.id}`,
+        time: s.time,
+        hostname: s.hostname,
+        items: [s],
+      });
+    }
+  }
+  return groups;
+}
+
 export function OverviewView({
   devices,
   vms,
@@ -40,6 +90,13 @@ export function OverviewView({
   const totalUsedGB = buckets.reduce((acc, b) => acc + b.usedBytes / 1024 ** 3, 0);
   const totalPct = totalQuotaGB > 0 ? Math.min(100, (totalUsedGB / totalQuotaGB) * 100) : 0;
   const primaryVmSlug = (vms.find((v) => v.primary) ?? vms[0])?.slug;
+
+  const [openGroupKeys, setOpenGroupKeys] = React.useState<Record<string, boolean>>({});
+  const snapshotGroups = React.useMemo(() => groupSnapshotsByRun(snapshots).slice(0, 12), [snapshots]);
+
+  const toggleGroup = (key: string) => {
+    setOpenGroupKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   return (
     <div className="space-y-6">
@@ -156,18 +213,6 @@ export function OverviewView({
             Restart agy
           </button>
         </div>
-        <button
-          type="button"
-          onClick={() => onDispatchJob('storage_stats')}
-          className="px-3.5 py-2 text-sm font-mono rounded border"
-          style={{
-            backgroundColor: 'var(--btn-sec-bg)',
-            color: 'var(--text-secondary)',
-            borderColor: 'var(--btn-sec-border)',
-          }}
-        >
-          Refresh Storage
-        </button>
       </div>
 
       {/* Active Alerts */}
@@ -314,7 +359,7 @@ export function OverviewView({
                           )}
                         </div>
                         <div className="text-[11px] font-mono truncate" style={{ color: 'var(--text-secondary)' }}>
-                          cron {vm.backupIntervalMin}m • expires {daysLeft}d
+                          cron {vm.backupIntervalMin >= 60 ? `${Math.round(vm.backupIntervalMin / 60)}h` : `${vm.backupIntervalMin}m`} • expires {daysLeft}d
                         </div>
                       </div>
                     </div>
@@ -394,36 +439,117 @@ export function OverviewView({
         <h2 className="text-sm font-mono uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
           Recent Restic Snapshots
         </h2>
-        {snapshots.length === 0 ? (
+        {snapshotGroups.length === 0 ? (
           <div className="text-sm" style={{ color: 'var(--text-muted)' }}>
-            No snapshots recorded yet. Run <code className="font-mono">Refresh Storage</code> or trigger a sync.
+            No snapshots recorded yet. Storage usage and snapshots update automatically after each backup.
           </div>
         ) : (
-          <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-            {snapshots.slice(0, 8).map((s) => (
-              <div key={s.id} className="py-2 flex items-center justify-between gap-2 text-sm">
-                <div className="min-w-0">
-                  <span className="font-mono font-semibold">{s.shortId}</span>{' '}
-                  <span style={{ color: 'var(--text-secondary)' }}>{s.hostname}</span>{' '}
-                  <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    {new Date(s.time).toLocaleString()}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onDispatchJob('snapshot_restore', s.id)}
-                  className="px-2 py-0.5 text-sm font-mono rounded border shrink-0"
-                  style={{
-                    backgroundColor: 'var(--btn-sec-bg)',
-                    borderColor: 'var(--btn-sec-border)',
-                    color: 'var(--btn-sec-text)',
-                  }}
-                  title="Restore snapshot onto Server VM"
+          <div className="space-y-2.5">
+            {snapshotGroups.map((group) => {
+              const isOpen = Boolean(openGroupKeys[group.key]);
+              return (
+                <div
+                  key={group.key}
+                  className="rounded border overflow-hidden"
+                  style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
                 >
-                  Restore
-                </button>
-              </div>
-            ))}
+                  <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => toggleGroup(group.key)}
+                      className="flex items-center gap-2.5 min-w-0 text-left flex-1"
+                    >
+                      <span
+                        className="font-mono text-xs shrink-0 w-4 inline-flex justify-center"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        {isOpen ? '▾' : '▸'}
+                      </span>
+                      <span className="font-mono text-xs sm:text-sm font-semibold whitespace-nowrap">
+                        {formatSnapshotTime(group.time)}
+                      </span>
+                      <span className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
+                        {group.hostname}
+                      </span>
+                      <span
+                        className="px-1.5 py-0.5 text-[10px] font-mono rounded border shrink-0"
+                        style={{
+                          borderColor: 'var(--border-subtle)',
+                          backgroundColor: 'var(--bg-surface)',
+                          color: 'var(--text-muted)',
+                        }}
+                      >
+                        {group.items.length} {group.items.length === 1 ? 'item' : 'items'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (
+                          window.confirm(
+                            `Restore all ${group.items.length} snapshots from ${formatSnapshotTime(group.time)}?`
+                          )
+                        ) {
+                          for (const item of group.items) {
+                            onDispatchJob('snapshot_restore', item.id);
+                          }
+                        }
+                      }}
+                      className="px-2.5 py-1.5 min-h-[34px] text-xs font-mono rounded border shrink-0"
+                      style={{
+                        backgroundColor: 'var(--btn-pri-bg)',
+                        borderColor: 'var(--btn-pri-bg)',
+                        color: 'var(--btn-pri-text)',
+                      }}
+                      title="Restore entire backup batch"
+                    >
+                      Restore All
+                    </button>
+                  </div>
+
+                  {isOpen && (
+                    <div
+                      className="border-t divide-y"
+                      style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface)' }}
+                    >
+                      {group.items.map((s) => (
+                        <div
+                          key={s.id}
+                          className="px-3.5 sm:px-6 py-2 flex items-center justify-between gap-2 text-xs sm:text-sm"
+                          style={{ borderColor: 'var(--border-subtle)' }}
+                        >
+                          <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="font-mono font-medium truncate">
+                              {getSnapshotLabel(s)}
+                            </span>
+                            <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                              {s.shortId}
+                            </span>
+                            <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                              {formatSnapshotTime(s.time)}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => onDispatchJob('snapshot_restore', s.id)}
+                            className="px-2.5 py-1 min-h-[32px] text-xs font-mono rounded border shrink-0"
+                            style={{
+                              backgroundColor: 'var(--btn-sec-bg)',
+                              borderColor: 'var(--btn-sec-border)',
+                              color: 'var(--btn-sec-text)',
+                            }}
+                            title="Restore only this snapshot"
+                          >
+                            Restore
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
